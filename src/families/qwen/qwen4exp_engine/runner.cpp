@@ -304,10 +304,9 @@ std::shared_ptr<const TextPromptContext> DecodeQwenImageContext(
   }
   if (offset != bytes.size())
     throw std::invalid_argument("Qwen prompt context has trailing bytes");
-  auto context = std::make_shared<QwenImageContext>();
-  context->cache_identity = prompt->cache_identity;
-  context->prompt = std::move(prompt);
-  return context;
+  // The constructor restores the cache identity and the per-image prefixes.
+  return std::make_shared<QwenImageContext>(
+      std::shared_ptr<const models::qwen::vision::Prompt>(std::move(prompt)));
 }
 
 class Qwen4expTextRunnerState final : public TextRunnerState {
@@ -833,7 +832,7 @@ public:
     if (!use_mtp_ || max_tokens <= 1) {
       return std::nullopt;
     }
-    auto& qfn = RequireQwenFlashNextState(state);
+    auto& qfn = RequireQwen4expState(state);
     const auto budget =
         std::min<std::size_t>(max_tokens, std::uint64_t{max_draft_tokens_} + 1);
     return qfn.session().PlanDecode(budget, sampler,
@@ -927,16 +926,16 @@ public:
     if (decodes.size() < 2 || !use_mtp_) {
       return std::nullopt;
     }
-    std::vector<QwenFlashNextSession::DecodeRequest> requests;
+    std::vector<Qwen4expSession::DecodeRequest> requests;
     requests.reserve(decodes.size());
     for (const auto& decode : decodes) {
       requests.push_back(
-          {&RequireQwenFlashNextState(decode.state.get()).session(),
+          {&RequireQwen4expState(decode.state.get()).session(),
            std::min<std::size_t>(decode.max_tokens,
                                  std::uint64_t{max_draft_tokens_} + 1),
            &decode.sampler.get(), nullptr});
     }
-    return QwenFlashNextSession::PlanBatch(requests);
+    return Qwen4expSession::PlanBatch(requests);
   }
 
   [[nodiscard]] std::vector<TextDecodeStep> DecodeBatchPlanned(
