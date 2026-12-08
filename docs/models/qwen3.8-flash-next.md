@@ -3,8 +3,8 @@
 Qwen3.8 Flash-Next is a mixture-of-experts model that reads text and images and
 writes text. Gufo runs its Q4 GGUF, sped up with incoai's DFlash2 draft model.
 The model's own multi-token prediction (MTP) head also works, but DFlash2 is
-faster, most of all for sampling and several users; see
-[Performance](#performance).
+faster, most of all for sampling and several users; see [Performance](#performance).
+Q4 or Q8 also run across two hosts: see the [TP2 guide](../internal/models/qwen3.8-flash-next/TP2.md).
 
 ## Files
 
@@ -40,9 +40,6 @@ MTP=~/.local/share/gufo/models/flash-next-q4/MTP/mtp-Qwen3.8-Flash-Next-shared-Q
 gufo serve llm --model flash-next-q4 --speculative mtp \
   --mtp-model "$MTP" --sessions 2 --context 32768
 ```
-
-To run one model across two Strix Halo hosts over InfiniBand, RoCE v2 or USB4
-cables (TP2, Q4 or Q8), see the [TP2 guide](../internal/models/qwen3.8-flash-next/TP2.md).
 
 ## Decoding modes
 
