@@ -62,13 +62,22 @@ std::size_t Uploader::SpanBytes(core::GgmlType type, std::size_t elements) {
   }
 }
 
+/// The routed kernels do not decode BF16 experts; a single host re-encodes
+/// them as Q8_0 (Projection), which the split copies do not.
+bool Uploader::RejectSplitBF16(const TensorRef& t) {
+  if (t.type != core::GgmlType::kBF16)
+    return false;
+  Fail("TP2 needs quantized routed experts, not BF16: " + std::string(t.name));
+  return true;
+}
+
 /// A gate or up projection: this rank's rows of every expert. Each share is
 /// a contiguous range of the file, so only it is read.
 DeviceTensor Uploader::CopyExpertRows(const TensorRef& t) {
   if (t.empty() || !ok || partition == nullptr) {
     return Projection(t);
   }
-  if (RejectFormat(t)) {
+  if (RejectFormat(t) || RejectSplitBF16(t)) {
     return {};
   }
   const std::size_t row_bytes = t.RowBytes();
@@ -152,6 +161,9 @@ DeviceTensor Uploader::CopyExpertRows(const TensorRef& t) {
 DeviceTensor Uploader::CopyExpertColumns(const TensorRef& t) {
   if (t.empty() || !ok || partition == nullptr) {
     return Copy(t);
+  }
+  if (RejectSplitBF16(t)) {
+    return {};
   }
   if (t.cols != partition->expert_ff) {
     Fail("routed tensor does not match the TP split: " + std::string(t.name));

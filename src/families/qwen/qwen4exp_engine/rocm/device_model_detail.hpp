@@ -184,6 +184,7 @@ struct Uploader {
 
   // Tensor-parallel weight sharding helpers (device_model_tp.cpp).
   static std::size_t SpanBytes(core::GgmlType type, std::size_t elements);
+  bool RejectSplitBF16(const TensorRef& t);
   DeviceTensor CopyExpertRows(const TensorRef& t);
   DeviceTensor CopyExpertColumns(const TensorRef& t);
   DeviceTensor CopySplitRows(const TensorRef& t, std::uint32_t begin,
