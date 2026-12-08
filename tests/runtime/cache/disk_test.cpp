@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -82,6 +83,20 @@ struct Directory {
   }
   ~Directory() { fs::remove_all(path); }
 };
+// Overwrites one byte of a payload file in place. The store skips the
+// checksum of a file it verified while its inode, size, mtime and ctime are
+// unchanged, and Linux stamps those times from a coarse clock, so a write in
+// the same tick as the file's last change can leave them all equal. Moving
+// mtime forward makes the store check the file again.
+void Corrupt(const fs::path& path, std::streamoff offset) {
+  {
+    std::fstream file(path, std::ios::in | std::ios::out | std::ios::binary);
+    file.seekp(offset);
+    file.put('\xff');
+  }
+  fs::last_write_time(path,
+                      fs::last_write_time(path) + std::chrono::seconds(1));
+}
 DiskFileId Id(unsigned n) {
   DiskFileId id{};
   id[0] = n & 255;
@@ -275,12 +290,7 @@ void LargePieceReadAndCorruption() {
   assert(copied == state.size() && read.bytes == state.size() &&
          !read.verification_cached);
   disk.PrefetchPayload(*snapshot, true, payload, payload.bytes);
-  {
-    std::fstream corrupt(directory.path / "v2/private" / DiskFileName(Id(3)),
-                         std::ios::in | std::ios::out | std::ios::binary);
-    corrupt.seekp(513);
-    corrupt.put('\xff');
-  }
+  Corrupt(directory.path / "v2/private" / DiskFileName(Id(3)), 513);
   bool invalid = false;
   try {
     (void)disk.ReadPayload(*snapshot, true, payload, staging,
@@ -1386,35 +1396,6 @@ void ValidationIndependentOfStoredReferences() {
   }
   assert(full.Snapshot().total_bytes == 0);
 }
-// The removal observer sees every dependency a retirement unlinks.
-void RemovalObserver() {
-  Directory d;
-  {
-    DiskStore init(ledger, d.path, 1000);
-  }
-  auto m = Manifest();
-  Payloads(d.path, m);
-  Put(d.path, m);
-  std::vector<std::pair<bool, DiskFileId>> removed;
-  {
-    DiskStore store(ledger, d.path, UINT64_MAX);
-    store.SetRemovalObserver([&](bool private_file, DiskFileId id) {
-      removed.emplace_back(private_file, id);
-    });
-    assert(store.Retire({7}));
-  }
-  std::vector<std::pair<bool, DiskFileId>> expected;
-  for (const auto& c : m.components) {
-    for (const auto& chunk : c.chunks)
-      expected.emplace_back(false, chunk.file);
-    for (const auto& piece : {c.tail, c.private_state})
-      if (piece)
-        expected.emplace_back(true, piece->file);
-  }
-  std::ranges::sort(removed);
-  std::ranges::sort(expected);
-  assert(!expected.empty() && removed == expected);
-}
 // A checkpoint of `count` tokens whose only payload is its own private state.
 constexpr std::array<std::uint8_t, 16> kTokenState{5, 6, 7};
 DiskManifest TokenManifest(std::uint64_t id, std::size_t count) {
@@ -1728,7 +1709,6 @@ void RemovalObserverNotifiedOnRetireAndReclaim() {
 }
 int main() {
   Format();
-  RemovalObserver();
   ChecksumReference();
   LargePieceReadAndCorruption();
   Ownership();

@@ -2616,11 +2616,6 @@ void DiskStore::ReclaimOrphans() {
     state->Reclaim();
   });
 }
-void DiskStore::SetRemovalObserver(
-    std::function<void(bool private_file, DiskFileId)> observer) {
-  std::lock_guard guard(impl_->mutex);
-  impl_->removal_observer = std::move(observer);
-}
 void DiskStore::WaitForReclamation() {
   std::lock_guard guard(impl_->reclamation_mutex);
   if (impl_->reclamation.valid()) {
@@ -2635,6 +2630,11 @@ void DiskStore::WaitForReclamation() {
     impl_->reclamation_error_reported = true;
     std::rethrow_exception(impl_->reclamation_error);
   }
+}
+void DiskStore::SetRemovalObserver(
+    std::function<void(bool private_file, DiskFileId)> observer) {
+  std::lock_guard guard(impl_->mutex);
+  impl_->removal_observer = std::move(observer);
 }
 #ifdef GUFO_CACHE_TESTING
 void DiskStore::SetReferenceValidationHook(void (*hook)(bool) noexcept) {

@@ -1,6 +1,6 @@
 # DiskStore removal observer
 
-Additive: `DiskStore::SetRemovalObserver` (`src/cache/disk.hpp`) notifies an
+Additive: `DiskStore::SetRemovalObserver` (`src/runtime/cache/disk.hpp`) notifies an
 optional callback after each chunk or private payload file is unlinked by
 retirement or orphan reclamation. Exceptions thrown by the callback are caught
 and ignored.

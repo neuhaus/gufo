@@ -11,8 +11,8 @@ pub const MAGIC: [u8; 8] = *b"GUFOMNF2";
 pub const FORMAT_VERSION: u32 = 2;
 pub const WINDOW_FORMAT_VERSION: u32 = 3;
 pub const MAX_TOKENS: usize = 2 * 1024 * 1024;
-/// A TP2 pair's checkpoint holds both ranks' components, with several row
-/// chunks per attention layer: at 262,144 tokens about 80,000 references.
+/// Large / long-context checkpoints can exceed 256 components and 65536
+/// chunk references.
 pub const MAX_COMPONENTS: usize = 1024;
 pub const MAX_REFERENCES: usize = 1 << 18;
 pub const MAX_INPUT_BYTES: usize = 65536;

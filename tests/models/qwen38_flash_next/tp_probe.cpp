@@ -30,13 +30,13 @@
 #include <utility>
 #include <vector>
 
-#include "src/models/qwen38_flash_next/engine.hpp"
+#include "src/families/qwen/qwen4exp_engine/engine.hpp"
 #include "src/runtime/sampling/sampling.hpp"
 #ifdef GUFO_ENABLE_TP2_RDMA
-#include "src/models/qwen38_flash_next/kernels/rocm/verbs.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/verbs.hpp"
 #endif
 
-namespace q = gufo::models::qwen38_flash_next;
+namespace q = gufo::models::qwen4exp;
 
 namespace {
 
