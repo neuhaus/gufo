@@ -50,6 +50,8 @@ pub struct GufoCliServeLlm {
     /// `--cache-ram-bytes`, already checked: `off` or a byte count.
     pub cache_ram: GufoCliString,
     pub cache_disk_directory: GufoCliBytes,
+    /// `--cache-ram-reserve-bytes`: RAM left to the OS and other processes.
+    pub cache_ram_reserve_bytes: GufoCliUnsigned,
     pub cache_disk_bytes: GufoCliUnsigned,
     pub cache_disk_staging_bytes: GufoCliUnsigned,
     pub log_progress: bool,
@@ -98,6 +100,7 @@ pub(crate) struct Config {
     pub max_buffered_output_bytes_total: Option<u64>,
     pub cache_ram: Option<Vec<u8>>,
     pub cache_disk_directory: Vec<u8>,
+    pub cache_ram_reserve_bytes: Option<u64>,
     pub cache_disk_bytes: Option<u64>,
     pub cache_disk_staging_bytes: Option<u64>,
     pub log_progress: bool,
@@ -154,6 +157,7 @@ impl Config {
             max_buffered_output_bytes_total: unsigned(self.max_buffered_output_bytes_total),
             cache_ram: string(&self.cache_ram),
             cache_disk_directory: bytes(&self.cache_disk_directory),
+            cache_ram_reserve_bytes: unsigned(self.cache_ram_reserve_bytes),
             cache_disk_bytes: unsigned(self.cache_disk_bytes),
             cache_disk_staging_bytes: unsigned(self.cache_disk_staging_bytes),
             log_progress: self.log_progress,
@@ -208,6 +212,7 @@ pub(crate) struct Options {
     max_buffered_output_total: usize,
     cache_ram: usize,
     cache_disk: usize,
+    cache_ram_reserve_bytes: usize,
     cache_disk_bytes: usize,
     cache_disk_staging_bytes: usize,
     log_progress: usize,
@@ -336,7 +341,7 @@ native until it holds more than 262144 tokens",
             b"",
             b"--dflash-model",
             b"PATH",
-            b"Path to Qwen DFlash2 GGUF file",
+            b"Path to the DFlash2 drafter",
             SPECULATIVE,
             Kind::Bytes,
         );
@@ -346,7 +351,7 @@ native until it holds more than 262144 tokens",
             b"",
             b"--dspark-model",
             b"PATH",
-            b"Path to DeepSeek V4 Flash DSpark support GGUF file",
+            b"Path to DeepSeek V4.1 Flash DSpark draft GGUF file",
             SPECULATIVE,
             Kind::Bytes,
         );
@@ -431,6 +436,16 @@ cache memory; sessions still reuse their own live state, and --cache-disk still 
 Flash-Next then use up to 512 MiB of backing for disk captures)",
             b"Cache",
             Kind::Custom,
+        );
+        let cache_ram_reserve_bytes = add(
+            b"",
+            b"--cache-ram-reserve-bytes",
+            b"N",
+            b"RAM the cache leaves to the OS and other processes (default: 4294967296). When set, \
+the automatic RAM-cache budget uses all free RAM above it instead of half, without the 32 GiB \
+cap; the cache gives memory back when other processes push free RAM below it",
+            b"Cache",
+            Kind::Unsigned,
         );
         let cache_disk = add(
             b"",
@@ -566,6 +581,7 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
             max_buffered_output_bytes,
             max_buffered_output_total,
             cache_ram,
+            cache_ram_reserve_bytes,
             cache_disk,
             cache_disk_bytes,
             cache_disk_staging_bytes,
@@ -620,6 +636,7 @@ impl Options {
             max_buffered_output_bytes_total: parsed.unsigned(self.max_buffered_output_total),
             cache_ram: parsed.bytes(self.cache_ram),
             cache_disk_directory: bytes(self.cache_disk),
+            cache_ram_reserve_bytes: parsed.unsigned(self.cache_ram_reserve_bytes),
             cache_disk_bytes: parsed.unsigned(self.cache_disk_bytes),
             cache_disk_staging_bytes: parsed.unsigned(self.cache_disk_staging_bytes),
             log_progress: parsed.flag(self.log_progress),

@@ -205,7 +205,12 @@ struct Uploader {
 
   DeviceTensor CopyF32(const TensorRef& t);
   DeviceTensor Widened(const TensorRef& t);
+  void EncodeRowsAsQ8(const TensorRef& t, std::uint8_t* dst) const;
   DeviceTensor CopyAsQ8_0(const TensorRef& t, bool bf16 = false);
+  DeviceTensor HalfProjection(std::initializer_list<const TensorRef*> parts);
+  static bool Halvable(std::initializer_list<const TensorRef*> parts);
+  DeviceTensor DenseProjection(const TensorRef& t,
+                               const qx::UploadHint& hint = {});
   DeviceTensor UploadWidened(const TensorRef& t);
   void SplitMtpProjection(const TensorRef& t, DeviceTensor& embedding,
                           DeviceTensor& hidden);

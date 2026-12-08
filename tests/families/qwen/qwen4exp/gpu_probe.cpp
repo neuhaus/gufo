@@ -8,16 +8,19 @@
 //              --tp-operation-id N (same on both ranks)
 //              [--tp-rdma-device NAME] (required with several devices)
 //           [--logit-rows N] [--nll nll.bin]
+//           [--kld-base base.kld --kld-out rows.bin]
 // The dump holds the last 64 rows of the final prefill pass, or with
 // --logit-rows the last N rows of every pass in position order. --nll
 // writes each position's negative log likelihood of the next prompt token
-// (float32, tokens - 1 values) and prints the mean.
+// (float32, tokens - 1 values) and prints the mean. --kld-base scores the
+// windows of a llama-perplexity --kl-divergence-base file the way
+// llama-perplexity --kl-divergence does (fresh context per window, rows
+// n_ctx/2 .. n_ctx-2) and writes float32 [kl, nll, base nll, same top,
+// p diff] per row to --kld-out; pass --batch and --context >= its n_ctx.
 // Independent predictor oracle: --mtp-model MTP.gguf --mtp-audit
 // MTP cost calibration: --mtp-model MTP.gguf --cost-audit C (0 = all)
 //                      [--depth N] (default: 0, 4096, 32768)
-// External reference: --kld-base FILE, a llama.cpp --kl-divergence-base file
-//                     (every TP rank needs the file's tokens)
-//                     [--kld-save OUT] writes Gufo's log-probs in its format
+// Under TP every rank needs the --kld-base file's tokens; rank 0 scores.
 // Matched-token decode: --prompt-file P --decode-file C --dump rows.bin
 //                       [--decode-ids ids.bin] (prefill P, then feed C's
 //                       tokens one at a time; row i predicts the token
@@ -59,6 +62,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/verbs.hpp"
 #endif
 #include QWEN4EXP_PROBE_MODEL_OPS
+#include QWEN4EXP_PROBE_MODEL_TRAITS
 
 namespace q = gufo::models::qwen4exp;
 
@@ -140,163 +144,6 @@ Stats Compare(const float* a, const float* b, std::size_t n) {
           max_abs};
 }
 
-/// Compares next-token distributions with a llama.cpp `--kl-divergence-base`
-/// file: "_logits_", n_ctx, n_vocab and n_chunk as int32, the chunks'
-/// n_ctx * n_chunk token ids, then for every chunk the log-probs of positions
-/// n_ctx / 2 .. n_ctx - 2, each as a float scale, a float minimum log-prob and
-/// n_vocab (padded to even) 16-bit codes: log-prob = minimum + scale * code,
-/// code 0 at or below the minimum. Runs every chunk from an empty session in
-/// prefill steps of `step` tokens and reports both perplexities, the mean
-/// KL(file || gufo) and how often the top tokens agree; with `save`, also
-/// writes Gufo's log-probs in the same format and quantization. Every rank
-/// runs the same forwards; only a reporting rank reads the log-probs.
-int EvaluateKld(q::rocm::Executor& executor, std::uint32_t vocab,
-                const std::string& path, const std::string& save,
-                std::uint32_t step, bool report) {
-  std::ifstream in(path, std::ios::binary);
-  std::array<char, 8> magic{};
-  std::array<std::int32_t, 3> header{};
-  if (!in.read(magic.data(), magic.size()) ||
-      std::string_view(magic.data(), magic.size()) != "_logits_" ||
-      !in.read(reinterpret_cast<char*>(header.data()),
-               header.size() * sizeof(std::int32_t))) {
-    std::fprintf(stderr, "%s is not a llama.cpp logits file\n", path.c_str());
-    return 1;
-  }
-  const auto [n_ctx, n_vocab, n_chunk] = header;
-  if (n_ctx < 4 || n_chunk < 1 || n_vocab < 1 ||
-      static_cast<std::uint32_t>(n_vocab) != vocab) {
-    std::fprintf(stderr, "logits file geometry does not match the model\n");
-    return 1;
-  }
-  std::vector<std::int32_t> tokens(static_cast<std::size_t>(n_ctx) * n_chunk);
-  if (!in.read(
-          reinterpret_cast<char*>(tokens.data()),
-          static_cast<std::streamsize>(tokens.size() * sizeof(std::int32_t)))) {
-    std::fprintf(stderr, "logits file has no tokens\n");
-    return 1;
-  }
-  const auto ctx = static_cast<std::uint32_t>(n_ctx);
-  const std::uint32_t first = ctx / 2;
-  const std::size_t codes = 2 * ((static_cast<std::size_t>(vocab) + 1) / 2) + 4;
-  std::vector<std::uint16_t> base(codes);
-  std::vector<std::uint16_t> mine(codes, 0);
-  std::ofstream out;
-  if (report && !save.empty()) {
-    out.open(save, std::ios::binary);
-    out.write(magic.data(), magic.size());
-    out.write(reinterpret_cast<const char*>(header.data()),
-              header.size() * sizeof(std::int32_t));
-    out.write(
-        reinterpret_cast<const char*>(tokens.data()),
-        static_cast<std::streamsize>(tokens.size() * sizeof(std::int32_t)));
-  }
-  std::vector<float> logits(static_cast<std::size_t>(step) * vocab);
-  double nll = 0.0;
-  double nll_base = 0.0;
-  double kl = 0.0;
-  std::size_t same_top = 0;
-  std::size_t count = 0;
-  std::string error;
-  for (std::int32_t chunk = 0; chunk < n_chunk; ++chunk) {
-    auto session = executor.CreateSession(
-        gufo::core::SessionMode::kAutoregressive, ctx, &error);
-    if (!session) {
-      std::fprintf(stderr, "session failed: %s\n", error.c_str());
-      return 1;
-    }
-    const std::int32_t* seq =
-        tokens.data() + static_cast<std::size_t>(chunk) * ctx;
-    for (std::uint32_t off = 0; off < ctx; off += step) {
-      const std::uint32_t n = std::min(step, ctx - off);
-      const bool scored = off + n > first && off + 1 < ctx;
-      if (!executor.Forward(*session,
-                            std::span<const std::int32_t>(seq + off, n),
-                            scored ? n : 0, scored ? logits.data() : nullptr,
-                            q::rocm::Executor::ForwardMode::kPrefill, &error)) {
-        std::fprintf(stderr, "prefill failed: %s\n", error.c_str());
-        return 1;
-      }
-      if (!scored || !report) {
-        continue;
-      }
-      for (std::uint32_t r = 0; r < n; ++r) {
-        const std::uint32_t pos = off + r;
-        if (pos < first || pos + 1 >= ctx) {
-          continue;
-        }
-        if (!in.read(
-                reinterpret_cast<char*>(base.data()),
-                static_cast<std::streamsize>(codes * sizeof(std::uint16_t)))) {
-          std::fprintf(stderr, "logits file ends early\n");
-          return 1;
-        }
-        const float* row = logits.data() + static_cast<std::size_t>(r) * vocab;
-        const float* top = std::max_element(row, row + vocab);
-        double sum = 0.0;
-        for (std::uint32_t i = 0; i < vocab; ++i) {
-          sum += std::exp(static_cast<double>(row[i] - *top));
-        }
-        const double lse = *top + std::log(sum);
-        const auto next = static_cast<std::uint32_t>(seq[pos + 1]);
-        nll += lse - row[next];
-        float scale = 0.0F;
-        float minimum = 0.0F;
-        std::memcpy(&scale, base.data(), sizeof(float));
-        std::memcpy(&minimum, base.data() + 2, sizeof(float));
-        const std::uint16_t* code = base.data() + 4;
-        nll_base -= static_cast<double>(scale) * code[next] + minimum;
-        // Like llama.cpp, skip tokens at the file's floor (code 0): their
-        // stored log-prob is only an upper bound.
-        double divergence = 0.0;
-        std::uint32_t base_top = 0;
-        for (std::uint32_t i = 0; i < vocab; ++i) {
-          if (code[i] == 0) {
-            continue;
-          }
-          const double lb = static_cast<double>(scale) * code[i] + minimum;
-          divergence += std::exp(lb) * (lb - (row[i] - lse));
-          if (code[i] > code[base_top]) {
-            base_top = i;
-          }
-        }
-        kl += divergence;
-        same_top += base_top == static_cast<std::uint32_t>(top - row);
-        ++count;
-        if (out.is_open()) {
-          // llama.cpp's quantization: 16 nats below the top logit in 16 bits.
-          const float lowest =
-              std::max(*std::min_element(row, row + vocab), *top - 16.0F);
-          const float log_sum = static_cast<float>(std::log(sum));
-          const float mine_scale = (*top - lowest) / 65535.0F;
-          const float mine_min = lowest - *top - log_sum;
-          std::memcpy(mine.data(), &mine_scale, sizeof(float));
-          std::memcpy(mine.data() + 2, &mine_min, sizeof(float));
-          for (std::uint32_t i = 0; i < vocab; ++i) {
-            mine[4 + i] = mine_scale > 0.0F && row[i] > lowest
-                              ? static_cast<std::uint16_t>(
-                                    std::lround((row[i] - lowest) / mine_scale))
-                              : 0;
-          }
-          out.write(
-              reinterpret_cast<const char*>(mine.data()),
-              static_cast<std::streamsize>(codes * sizeof(std::uint16_t)));
-        }
-      }
-    }
-  }
-  if (report) {
-    const double positions = static_cast<double>(count);
-    std::printf(
-        "kld chunks=%d positions=%zu ppl=%.4f ppl_base=%.4f mean_kld=%.6f "
-        "top1_agree=%.2f%%\n",
-        n_chunk, count, std::exp(nll / positions),
-        std::exp(nll_base / positions), kl / positions,
-        100.0 * static_cast<double>(same_top) / positions);
-  }
-  return 0;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -305,9 +152,9 @@ int main(int argc, char** argv) {
   std::string dump_path;
   std::uint32_t every_pass_rows = 0;  ///< --logit-rows: rows kept per pass
   std::string nll_path;
+  std::string kld_base;  ///< llama-perplexity --kl-divergence-base file
+  std::string kld_out;
   std::string mtp_path;
-  std::string kld_base;
-  std::string kld_save;
   std::string decode_text;
   std::string decode_ids_path;
   bool decode = false;
@@ -462,10 +309,6 @@ int main(int argc, char** argv) {
       }
     } else if (arg == "--dump") {
       dump_path = next();
-    } else if (arg == "--kld-base") {
-      kld_base = next();
-    } else if (arg == "--kld-save") {
-      kld_save = next();
     } else if (arg == "--logit-rows") {
       const auto value = next();
       std::uint32_t rows = 0;
@@ -479,6 +322,10 @@ int main(int argc, char** argv) {
       every_pass_rows = rows;
     } else if (arg == "--nll") {
       nll_path = next();
+    } else if (arg == "--kld-base") {
+      kld_base = next();
+    } else if (arg == "--kld-out") {
+      kld_out = next();
     } else {
       std::fprintf(stderr, "unknown argument %s\n", arg.c_str());
       return 2;
@@ -498,6 +345,14 @@ int main(int argc, char** argv) {
   }
   if ((mtp_audit || cost_audit) && mtp_path.empty()) {
     std::fprintf(stderr, "MTP audits require --mtp-model\n");
+    return 2;
+  }
+  if (kld_base.empty() != kld_out.empty() ||
+      (!kld_base.empty() &&
+       (!nll_path.empty() || every_pass_rows != 0 || !dump_path.empty() ||
+        reference || decode || cost_audit || mtp_audit))) {
+    std::fprintf(stderr,
+                 "--kld-base needs --kld-out and no other probe options\n");
     return 2;
   }
   if (!nll_path.empty() && (every_pass_rows != 0 || !dump_path.empty())) {
@@ -675,7 +530,7 @@ int main(int argc, char** argv) {
   options.max_batch = batch;
   options.max_context = context;
   options.max_logit_rows =
-      !nll_path.empty()
+      !nll_path.empty() || !kld_base.empty()
           ? batch
           : std::min<std::uint32_t>(
                 batch, every_pass_rows != 0 ? every_pass_rows : 64);
@@ -698,6 +553,8 @@ int main(int argc, char** argv) {
   // tests/families/qwen/qwen4exp/CMakeLists.txt) launches through its own
   // operator table.
   options.ops = &QWEN4EXP_PROBE_MODEL_NS::rocm::Ops();
+  options.bf16_prefill_residual =
+      QWEN4EXP_PROBE_MODEL_NS::Traits().bf16_prefill_residual();
   auto executor =
       q::rocm::Executor::Create(*device, ngram.get(), options, &error);
   if (!executor) {
@@ -729,8 +586,129 @@ int main(int argc, char** argv) {
     }
   }
   if (!kld_base.empty()) {
-    return EvaluateKld(*executor, c.vocab_size, kld_base, kld_save,
-                       options.max_logit_rows, tp_rank == 0);
+    // Mirrors llama.cpp tools/perplexity/perplexity.cpp: base log-probs
+    // are 16-bit codes over the top 16 nats of each row.
+    std::ifstream in(kld_base, std::ios::binary);
+    char magic[8] = {};
+    std::int32_t n_ctx = 0, n_vocab = 0, n_chunk = 0;
+    in.read(magic, 8);
+    in.read(reinterpret_cast<char*>(&n_ctx), 4);
+    in.read(reinterpret_cast<char*>(&n_vocab), 4);
+    in.read(reinterpret_cast<char*>(&n_chunk), 4);
+    if (!in || std::memcmp(magic, "_logits_", 8) != 0 ||
+        n_vocab != static_cast<std::int32_t>(c.vocab_size) ||
+        n_ctx > static_cast<std::int32_t>(batch) ||
+        n_ctx > static_cast<std::int32_t>(context)) {
+      std::fprintf(stderr, "bad kld base (n_ctx %d n_vocab %d vs %u)\n", n_ctx,
+                   n_vocab, c.vocab_size);
+      return 2;
+    }
+    std::vector<std::int32_t> all(static_cast<std::size_t>(n_ctx) * n_chunk);
+    in.read(reinterpret_cast<char*>(all.data()),
+            static_cast<std::streamsize>(all.size() * 4));
+    const int first = n_ctx / 2;
+    const int scored = n_ctx - 1 - first;
+    const std::size_t nv = 2 * ((n_vocab + 1) / 2) + 4;
+    std::vector<std::uint16_t> base(static_cast<std::size_t>(scored) * nv);
+    std::vector<float> out(static_cast<std::size_t>(n_ctx - first) * n_vocab);
+    std::vector<float> rec(static_cast<std::size_t>(scored) * 5);
+    // Every rank runs the same forwards; only rank 0 scores and writes.
+    const bool report = tp_rank == 0;
+    std::ofstream res;
+    if (report)
+      res.open(kld_out, std::ios::binary);
+    double skl = 0, snll = 0, snllb = 0;
+    std::size_t same = 0, count = 0;
+    for (int k = 0; k < n_chunk; ++k) {
+      in.read(reinterpret_cast<char*>(base.data()),
+              static_cast<std::streamsize>(base.size() * 2));
+      if (!in) {
+        std::fprintf(stderr, "short kld base at chunk %d\n", k);
+        return 1;
+      }
+      auto s = executor->CreateSession(gufo::core::SessionMode::kAutoregressive,
+                                       context, &error);
+      const std::int32_t* toks =
+          all.data() + static_cast<std::size_t>(k) * n_ctx;
+      if (!s || !executor->Forward(
+                    *s, std::span<const std::int32_t>(toks, n_ctx),
+                    static_cast<std::uint32_t>(n_ctx - first), out.data(),
+                    q::rocm::Executor::ForwardMode::kPrefill, &error, {}, {})) {
+        std::fprintf(stderr, "chunk %d failed: %s\n", k, error.c_str());
+        return 1;
+      }
+      if (!report)
+        continue;
+      const unsigned workers =
+          std::max(1U, std::min(16U, std::thread::hardware_concurrency()));
+      std::vector<std::thread> pool;
+      for (unsigned w = 0; w < workers; ++w) {
+        pool.emplace_back([&, w] {
+          for (int i = static_cast<int>(w); i < scored; i += workers) {
+            const float* row =
+                out.data() + static_cast<std::size_t>(i) * n_vocab;
+            const std::uint16_t* b =
+                base.data() + static_cast<std::size_t>(i) * nv;
+            float scale, minlp;
+            std::memcpy(&scale, b, 4);
+            std::memcpy(&minlp, b + 2, 4);
+            b += 4;
+            int imax = 0;
+            for (int v = 1; v < n_vocab; ++v)
+              if (row[v] > row[imax])
+                imax = v;
+            double sum = 0;
+            for (int v = 0; v < n_vocab; ++v)
+              sum += std::exp(static_cast<double>(row[v]) - row[imax]);
+            const double lse = row[imax] + std::log(sum);
+            const int tok = toks[first + i + 1];
+            const double nll = lse - row[tok];
+            const double nllb = -(scale * b[tok] + minlp);
+            double kl = 0;
+            int imaxb = 0;
+            float pmax = 0;
+            for (int v = 0; v < n_vocab; ++v) {
+              const float lpb = scale * b[v] + minlp;
+              if (v == 0 || lpb > pmax) {
+                pmax = lpb;
+                imaxb = v;
+              }
+              if (lpb > -16.F)
+                kl +=
+                    std::exp(static_cast<double>(lpb)) * (lpb - (row[v] - lse));
+            }
+            float* r = rec.data() + static_cast<std::size_t>(i) * 5;
+            r[0] = static_cast<float>(kl);
+            r[1] = static_cast<float>(nll);
+            r[2] = static_cast<float>(nllb);
+            r[3] = imax == imaxb ? 1.F : 0.F;
+            r[4] = static_cast<float>(std::exp(-nll) - std::exp(-nllb));
+          }
+        });
+      }
+      for (auto& t : pool)
+        t.join();
+      res.write(reinterpret_cast<const char*>(rec.data()),
+                static_cast<std::streamsize>(rec.size() * 4));
+      for (int i = 0; i < scored; ++i) {
+        skl += rec[i * 5];
+        snll += rec[i * 5 + 1];
+        snllb += rec[i * 5 + 2];
+        same += rec[i * 5 + 3] != 0;
+        ++count;
+      }
+      std::printf("chunk %d/%d mean kl %.6f top1 %.4f\n", k + 1, n_chunk,
+                  skl / count, static_cast<double>(same) / count);
+      std::fflush(stdout);
+    }
+    if (!report)
+      return 0;
+    std::printf(
+        "kld %zu positions mean kl %.6f nll %.6f base nll %.6f "
+        "same top %.4f\n",
+        count, skl / count, snll / count, snllb / count,
+        static_cast<double>(same) / count);
+    return res ? 0 : 1;
   }
   auto session = executor->CreateSession(
       gufo::core::SessionMode::kAutoregressive, context, &error);
