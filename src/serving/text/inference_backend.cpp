@@ -789,6 +789,14 @@ void InferenceBackend::set_tp_config(TextTpConfig config) {
 #endif
 }
 
+bool InferenceBackend::tp_rank_zero() const {
+#if defined(ENGINE_ENABLE_HIP)
+  return impl_->tp.world_size == 2 && impl_->tp.rank == 0;
+#else
+  return false;
+#endif
+}
+
 bool InferenceBackend::run_worker(std::string* error) {
 #if defined(ENGINE_ENABLE_HIP) && defined(GUFO_HAS_TP2_CONTROL)
   const auto state = impl_->Snapshot();

@@ -137,6 +137,8 @@ public:
   /// or empty. Once it did, every later request fails and the server is not
   /// ready.
   [[nodiscard]] std::string tp_failure() const;
+  /// True if `set_tp_config` made this backend rank 0 of a TP2 pair.
+  [[nodiscard]] bool tp_rank_zero() const;
 
   /// Stable model identifier used in API responses.
   [[nodiscard]] std::string model_id() const override;

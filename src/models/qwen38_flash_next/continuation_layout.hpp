@@ -30,6 +30,8 @@ enum class ContinuationPart {
   kDraftRawKeys,
   kDraftResidual,
   kKeptHidden,
+  /// The DFlash2 drafter's context window (Dflash2::WindowHeader and rows).
+  kDraftWindow,
 };
 
 struct ContinuationComponent {
@@ -62,8 +64,11 @@ struct ContinuationRankHeads {
 
 class ContinuationLayout {
 public:
+  /// `draft_window_bytes`: a DFlash2 session's cached drafter window
+  /// (Dflash2::kWindowBytes), zero for none.
   ContinuationLayout(const Config&, bool mtp, std::uint32_t context,
                      std::uint32_t kept_rows,
+                     std::size_t draft_window_bytes = 0,
                      const ContinuationRankHeads& rank = {});
   [[nodiscard]] std::span<const ContinuationComponent> Components() const {
     return components_;
