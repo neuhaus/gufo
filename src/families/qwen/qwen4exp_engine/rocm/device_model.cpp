@@ -391,8 +391,7 @@ DeviceTensor Uploader::CopyAsQ8_0(const TensorRef& t, bool bf16) {
   std::vector<std::uint8_t> host(size);
   EncodeRowsAsQ8(t, host.data());
   ReleaseTensorPages(t);
-  if (hipMemcpy(ptr, host.data(), size, hipMemcpyHostToDevice) !=
-          hipSuccess ||
+  if (hipMemcpy(ptr, host.data(), size, hipMemcpyHostToDevice) != hipSuccess ||
       (peer_ptr != nullptr && hipMemcpy(peer_ptr, host.data(), size,
                                         hipMemcpyHostToDevice) != hipSuccess) ||
       hipMemset(static_cast<std::uint8_t*>(ptr) + size, 0, kTailMargin) !=
@@ -485,8 +484,9 @@ DeviceTensor Uploader::HalfProjection(
     }
     if (hipMemcpy(ptr, host.data(), size, hipMemcpyHostToDevice) !=
             hipSuccess ||
-        (peer_ptr != nullptr && hipMemcpy(peer_ptr, host.data(), size,
-                                          hipMemcpyHostToDevice) != hipSuccess)) {
+        (peer_ptr != nullptr &&
+         hipMemcpy(peer_ptr, host.data(), size, hipMemcpyHostToDevice) !=
+             hipSuccess)) {
       Fail("upload failed for " + std::string((*parts.begin())->name));
       return d;
     }
@@ -715,8 +715,8 @@ void Uploader::SplitReencodedMtpProjection(const TensorRef& t,
     bytes += part_bytes + kTailMargin;
     const auto* src =
         static_cast<const std::uint8_t*>(combined.data) + part * row_bytes;
-    if (hipMemcpy2D(dst.data, row_bytes, src, 2 * row_bytes, row_bytes,
-                    t.rows, hipMemcpyDeviceToDevice) != hipSuccess ||
+    if (hipMemcpy2D(dst.data, row_bytes, src, 2 * row_bytes, row_bytes, t.rows,
+                    hipMemcpyDeviceToDevice) != hipSuccess ||
         hipMemset(static_cast<std::uint8_t*>(dst.data) + part_bytes, 0,
                   kTailMargin) != hipSuccess) {
       Fail("MTP split projection copy failed");
@@ -906,8 +906,7 @@ DeviceMixer Uploader::Mixer(const HcMixer& m) {
   // (llama.cpp's Q8_0 conversion keeps the mixers at BF16) are re-encoded to
   // it; otherwise they would run as separate kernels.
   const auto dense = [&](const TensorRef& t) {
-    return t.type == core::GgmlType::kQ5_K ||
-                   t.type == core::GgmlType::kQ6_K ||
+    return t.type == core::GgmlType::kQ5_K || t.type == core::GgmlType::kQ6_K ||
                    t.type == core::GgmlType::kBF16
                ? CopyAsQ8_0(t, /*bf16=*/true)
                : Copy(t);
@@ -1207,8 +1206,8 @@ bool DeviceModel::SetDraftVocab(std::uint32_t prefix_rows,
     allocations_.push_back(q4k);
     bytes_ += bytes + detail::kTailMargin;
     QuantizeQ8_0ToQ4K(head.data, q4k, prefix_rows, head.cols, nullptr);
-    if (hipMemsetAsync(static_cast<std::uint8_t*>(q4k) + bytes, 0, detail::kTailMargin,
-                       nullptr) != hipSuccess ||
+    if (hipMemsetAsync(static_cast<std::uint8_t*>(q4k) + bytes, 0,
+                       detail::kTailMargin, nullptr) != hipSuccess ||
         hipStreamSynchronize(nullptr) != hipSuccess)
       return fail("Q4_K draft head quantization failed");
     draft_output_.data = q4k;
@@ -1271,9 +1270,9 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 }
 
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
-    const ModelWeights& w, const MtpWeights* mtp,
-    qx::WeightSource& source, std::string* error_msg,
-    const distributed::TpPartition* partition, Communicator* communicator) {
+    const ModelWeights& w, const MtpWeights* mtp, qx::WeightSource& source,
+    std::string* error_msg, const distributed::TpPartition* partition,
+    Communicator* communicator) {
   const auto trunk = source.Regions(false);
   std::vector<core::GgufMappedRegion> shards(trunk.begin(), trunk.end());
   const auto shard_count = static_cast<std::uint32_t>(shards.size());

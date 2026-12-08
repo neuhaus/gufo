@@ -170,14 +170,12 @@ struct Uploader {
 
   [[nodiscard]] bool Source(const TensorRef& t, std::size_t size, void* device,
                             std::uint64_t relative_offset = 0);
-  DeviceTensor CopyFormat(const TensorRef& t,
-                          const qx::UploadHint& hint);
+  DeviceTensor CopyFormat(const TensorRef& t, const qx::UploadHint& hint);
   bool RejectFormat(const TensorRef& t);
   void FailAllocation(std::string_view name, std::size_t size);
   void Fail(const std::string& message);
   [[nodiscard]] hipError_t Allocate(void** pointer, std::size_t size);
-  DeviceTensor Projection(const TensorRef& t,
-                          const qx::UploadHint& hint = {});
+  DeviceTensor Projection(const TensorRef& t, const qx::UploadHint& hint = {});
   DeviceTensor CopyRange(const TensorRef& t, std::uint64_t relative_offset,
                          std::size_t size, std::uint32_t experts);
   DeviceTensor Copy(const TensorRef& t);

@@ -668,21 +668,23 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
           !PromptLayer(il, n, &view, error_msg))
         return false;
       const DeviceLayer& l = *view;
-      if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, speculative, error_msg,
-                                   embeddings_ready, checkpoints)) {
+      if (c.IsPleLayer(il) && !Ple(l, session, n, s_.res, speculative,
+                                   error_msg, embeddings_ready, checkpoints)) {
         return false;
       }
       // Both stacked SSM projections consume the same F16 input. Avoid writing
-      // unused F32/Q8 copies when the wide mixer can supply that input directly.
-      // A layer whose mixed read is a drafter feature keeps its F32 copy.
-      const bool half_only =
-          WidePrefill(n) && n <= options_.max_batch && l.linear &&
-          !(options_.dflash2_mixed && DflashLayer(il)) &&
-          DenseF16Route(l.ssm_in, n) && l.ssm_alpha_beta.type == GgmlType::kF16 &&
-          l.ssm_alpha_beta.cols == l.ssm_in.cols;
+      // unused F32/Q8 copies when the wide mixer can supply that input
+      // directly. A layer whose mixed read is a drafter feature keeps its F32
+      // copy.
+      const bool half_only = WidePrefill(n) && n <= options_.max_batch &&
+                             l.linear &&
+                             !(options_.dflash2_mixed && DflashLayer(il)) &&
+                             DenseF16Route(l.ssm_in, n) &&
+                             l.ssm_alpha_beta.type == GgmlType::kF16 &&
+                             l.ssm_alpha_beta.cols == l.ssm_in.cols;
       mix_next_ = l.linear ? &l.ssm_in : &l.attn_qkv;
-      const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject,
-                                  n, error_msg, half_only);
+      const bool mixed_ok = HcMix(l.hc_attn, s_.res, normed, s_.mixed,
+                                  s_.inject, n, error_msg, half_only);
       mix_next_ = nullptr;
       if (!mixed_ok)
         return false;
@@ -707,8 +709,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
                              speculative, error_msg, false, true, capture)) {
           return false;
         }
-      } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out, n,
-                            &session.control_->position,
+      } else if (!Attention(l, session.attention_[il], s_.mixed, s_.block_out,
+                            n, &session.control_->position,
                             &session.control_->blocks, start_pos, pool_grid,
                             session.max_context_, sparse, error_msg,
                             last_attention, false, true, pass_rows)) {
@@ -720,8 +722,9 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
               ? (c.IsPleLayer(il + 1) ? nullptr
                                       : layers[il + 1].hc_attn.norm.f32())
               : nullptr;
-      const float* next_inject =
-          next_norm != nullptr ? InjectWeights(layers[il + 1].hc_attn) : nullptr;
+      const float* next_inject = next_norm != nullptr
+                                     ? InjectWeights(layers[il + 1].hc_attn)
+                                     : nullptr;
       // Cache updates precede the FFN. Without MTP, only requested head rows
       // and each checkpoint's frontier row consume the final layer's residual.
       // Keep aligned tiles and at least 96 rows to retain the wide arithmetic.
@@ -781,7 +784,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         std::vector<std::pair<std::uint32_t, std::uint32_t>> merged;
         for (const auto& window : windows) {
           if (!merged.empty() && window.first <= merged.back().second)
-            merged.back().second = std::max(merged.back().second, window.second);
+            merged.back().second =
+                std::max(merged.back().second, window.second);
           else
             merged.push_back(window);
         }

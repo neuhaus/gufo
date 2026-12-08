@@ -2076,7 +2076,7 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
                        bool confidence, bool candidates, const Session* draft,
                        std::string* error_msg) const {
   const ext::qwen::qwen4exp::MtpHeadArgs args{head,       res,        token,
-                                                confidence, candidates, draft};
+                                              confidence, candidates, draft};
   return stages_->MtpHead(StageCtx(nullptr, 1, error_msg), args);
 }
 

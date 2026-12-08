@@ -304,8 +304,8 @@ void CheckAttentionProjection(
                            static_cast<float*>(actual[1]) + 8,
                            static_cast<__half*>(actual[2]) + 8,
                            static_cast<__half*>(actual[3]) + 8, batch, position,
-                           1e7F, 1e-6F, heads, 2560, stream, vision.rope(), yarn,
-                           kv_heads))
+                           1e7F, 1e-6F, heads, 2560, stream, vision.rope(),
+                           yarn, kv_heads))
     throw std::runtime_error("attention fusion rejected the model shape");
   CheckHip(hipStreamEndCapture(stream, &graph), "attention capture end");
   CheckHip(hipGraphInstantiate(&replay, graph, nullptr, nullptr, 0),

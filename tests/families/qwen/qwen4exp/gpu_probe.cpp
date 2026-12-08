@@ -46,6 +46,8 @@
 #include <vector>
 
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
+#include "src/families/qwen/qwen4exp_engine/distributed/tp_partition.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/communicator.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
@@ -56,8 +58,6 @@
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
-#include "src/families/qwen/qwen4exp_engine/distributed/tp_partition.hpp"
-#include "src/families/qwen/qwen4exp_engine/rocm/communicator.hpp"
 #ifdef GUFO_ENABLE_TP2_RDMA
 #include "src/families/qwen/qwen4exp_engine/rocm/verbs.hpp"
 #endif

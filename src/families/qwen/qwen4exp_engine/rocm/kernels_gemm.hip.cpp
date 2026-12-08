@@ -2578,9 +2578,9 @@ bool AttentionF16GemmImpl(const void* weights, const __half* input,
       query == nullptr || gate == nullptr || keys == nullptr ||
       values == nullptr || position == nullptr)
     return false;
-  const AttentionProjectionOutput output{
-      q_gamma, k_gamma, query, gate, keys,     values,
-      position, theta,  eps,   rope, yarn, kv_heads};
+  const AttentionProjectionOutput output{q_gamma, k_gamma, query,    gate,
+                                         keys,    values,  position, theta,
+                                         eps,     rope,    yarn,     kv_heads};
   // One 256-row tile per query, gate, key or value head (52; 26 on a TP2
   // rank). Four row tiles per token tile in launch order share each
   // activation tile's read (8.8 to 7.9 ms at 4,096 tokens); the group must

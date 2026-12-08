@@ -145,8 +145,7 @@ std::shared_ptr<Model> Model::Load(
     return nullptr;
   }
   if (options.tp_world_size != 1 && options.tp_world_size != 2) {
-    AssignError(error_msg,
-                "TP world size must be one or two");
+    AssignError(error_msg, "TP world size must be one or two");
     return nullptr;
   }
   if (options.tp_world_size == 1 && options.tp_rank != 0) {
