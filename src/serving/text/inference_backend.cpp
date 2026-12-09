@@ -1268,6 +1268,10 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
       source.reasoning =
           state->scheduler->runner().InitialOutputState(request) ==
           TextGenerationBackend::InitialOutputState::kReasoning;
+      source.history_tool_calls =
+          std::ranges::any_of(request.messages, [](const auto& message) {
+            return !message.tool_calls.empty();
+          });
     }
     return impl_->StartTpRequest(
         state, std::move(prompt->tokens), max_tokens, effective_sampling,

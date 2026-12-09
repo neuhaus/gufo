@@ -194,6 +194,9 @@ struct TpConstraintSource {
   bool parallel_tool_calls{true};
   /// The output starts in reasoning (the runner's initial output state).
   bool reasoning{false};
+  /// The history holds tool calls: without allowed calls the constraint bans
+  /// the call marker (#1232), which rank 1 cannot see without the messages.
+  bool history_tool_calls{false};
   bool operator==(const TpConstraintSource&) const = default;
 };
 

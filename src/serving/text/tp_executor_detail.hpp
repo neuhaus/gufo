@@ -156,6 +156,12 @@ inline std::shared_ptr<const sampling::TokenConstraint> RebuildConstraint(
   request.tool_choice =
       static_cast<ChatRequest::ToolChoice>(source.tool_choice);
   request.parallel_tool_calls = source.parallel_tool_calls;
+  // ConstrainChatRequest only asks whether the history holds a call.
+  if (source.history_tool_calls) {
+    auto& call = request.messages.emplace_back();
+    call.role = decltype(call.role)::kAssistant;
+    call.tool_calls.emplace_back().name = "history";
+  }
   if (!source.response_format_json.empty()) {
     const auto format = json::parse(source.response_format_json);
     request.response_format =

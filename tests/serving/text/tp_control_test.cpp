@@ -256,6 +256,7 @@ int main() {
         .tool_choice = 2,
         .parallel_tool_calls = false,
         .reasoning = true,
+        .history_tool_calls = true,
     };
     Require(server->SendCommand(sourced, &server_error), server_error);
     TpControlCommand got_sourced;
