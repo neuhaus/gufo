@@ -540,6 +540,15 @@ On both hosts, from one commit (record it and the binary hash):
    `~+1.5–2.5%` Q8 C4 (and complex on `UD-Q4_K_XL` where shared vs routed
    quantization types can differ). Deferred until a clean Q8 MoE pass justifies
    touching the shared routed MoE kernels.
+9. **Intermittent Q8 MTP decode stalls**: some single-stream 512-token greedy
+   decodes run about 20% slower with identical draft acceptance (261 accepted,
+   63.5%), on both `v0.39.0-rdma` and the `v0.41.0` merge (December 9, Gen2
+   USB4 link: v0.39 44.2/46.0 against 53–57 tok/s; the merge once 42.7
+   against 54–57). Under `rocprofv3` kernel tracing, which serializes the
+   queues, both builds ran steadily at 50 tok/s, so the time is probably spent
+   waiting in the exchange (a late send, one rank arriving late, or the link)
+   rather than in kernels. Next: per-dispatch timestamps of each layer's
+   exchange wait on both ranks during a slow request, without serializing.
 ## ROCm 10.1 upstream integration
 
 The integration through upstream `eb1d52e6` (#894) uses the pinned ROCm 10.1 toolchain.
