@@ -780,3 +780,65 @@ subset draft vocabulary head before selecting candidates.
   (`−2.0%`), while Q8 regressed across MTP greedy (`73.75 → 61.88`, `−16.1%`),
   sampled (`58.51 → 50.75`, `−13.3%`), and C4 (`113.59 → 97.64`, `−14.0%`). Reverted
   cleanly back to `f5bd5ead`.
+
+### Upstream `v0.41.0` integration (December 8–9, 2026)
+
+Upstream `v0.41.0` (`06aea4c2`) was merged in three stages: through #1612;
+through the shared engine (#1628) and our seam PRs #1559/#1560/#1561 (now
+upstream); then the rest of `v0.41.0`.
+
+- **TP2 now lives in the shared engine.** Upstream runs Flash-Next and
+  Qwen4-35B-A3B on one engine (`src/families/qwen/qwen4exp_engine`). The TP2
+  sources moved with it: `rocm/{communicator.hpp,device_model_tp.cpp,
+  executor_tp.cpp,kernels_tp.hip.cpp,verbs.{cpp,hpp}}` and
+  `distributed/{rdma_gid,tp_partition}.{cpp,hpp}`, namespace
+  `gufo::models::qwen4exp`. A model opts in with
+  `ModelTraits::supports_tp2()`: Flash-Next returns true, Qwen4-35B-A3B keeps
+  the default false. `gufo_qwen_qwen4exp_engine_rdma` builds `verbs.cpp` when
+  `GUFO_ENABLE_TP2_RDMA` is on. The TP tests moved to
+  `tests/families/qwen/qwen4exp` (`qwen4exp_tp_partition_test`,
+  `qwen4exp_rdma_gid_test`).
+- **Weight upload.** The fork's out-of-line `detail::Uploader` keeps
+  cooperative RDMA loading. Upstream's new uploads (`HalfProjection` for BF16
+  projections, `EncodeRowsAsQ8`, Q5_K stacks, BF16 routed experts re-encoded
+  as Q8_0, a deduplicated release of mapped shard pages) were ported to it,
+  each with peer staging. The TP expert split keeps Q6_K routed experts native
+  (#1712) when half an expert's width is a multiple of 256, and rejects BF16
+  routed experts, which only a single host re-encodes. TP2 needs a Q8_0 MTP
+  projection; the Q5_K one is local-only. TP2's split layers do not use the
+  BF16-to-F16 projection routes (#1679) yet.
+- **Executor.** The layer loop runs upstream's single-host body unchanged and
+  the fork's TP path when the all-reduce is on. The BF16 wide-prefill residual
+  (#1754) and DFlash2 (#1660, #1775, #1787) stay off under TP2. Upstream's
+  paired Q8_0 expert kernel replaced the fork's `wide_pairs` route hints.
+  Attention fusion takes `kv_heads` (1 or 2), and the dense GEMM keeps the TP
+  SSM-out tile. Expert counts stay fresh on every pass (#1770) on both paths.
+  GEMM raster groups are sized by weight bytes (#1759), so TP's half-width
+  projections get smaller groups; this has not been measured separately.
+- **Serving.** Rank 1 applies `--cache-ram-reserve-bytes` (#1736) before it
+  sizes anything; pass the same value to both ranks. The probe's KLD mode is
+  upstream's `--kld-base`/`--kld-out`, with only rank 0 scoring under TP.
+
+Verification so far (`gpu-tp2`, ROCm 10.1, built in `gufo-nix:current` plus
+the new Rust toolchain):
+
+- Repository checks pass: source layout, extension API, isolation, docs,
+  dependencies. The pinned `check-format.py` and the nixbox PR check are
+  still to be run.
+- CTest `tp_control`, `tp_peer_store`, `tp_executor`,
+  `tp_executor_read_ahead`, plus `qwen4exp_tp_partition_test` and
+  `qwen4exp_rdma_gid_test`: all pass.
+- Q8 + MTP pair over `usb4_rdma0` (links at Gen2, 10 Gb/s): loads in 48 s,
+  greedy answers match v0.39, and a repeated prompt reuses all 64 cached
+  tokens. 512-token greedy decode, three runs per start, alternating builds:
+  the merge 54.3–57.3 tok/s (median 55.6), v0.39 44.2–57.0 (median 53.8),
+  with identical acceptance (261 of 512, 63.5%). Four concurrent 256-token
+  requests: 99.5 against 106.3 tok/s, one run each.
+- The first start after the hosts' reboot failed with a verbs protection
+  error (`status 4`) during load. It left both rails `gpu_stopped=1` until
+  `thunderbolt_ibverbs` (0.4.0.dk15) was reloaded, and did not recur in
+  nine starts of either build after that.
+
+Still open for the release: `bench_tp2.py` on Gen3 links against
+`v0.39.0-rdma`, the TP2 functional suites, Q4, the nixbox PR check, and the
+intermittent decode stalls ([Open](#open), item 9).
