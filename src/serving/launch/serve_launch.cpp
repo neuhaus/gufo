@@ -166,10 +166,10 @@ ServeResult ServeLaunchContext::Serve() {
     return ServeResult{.exit_code = 1};
   }
   // Rank 0 of a TP2 pair exits when its peer or link is lost.
-  TpPairWatch pair_watch(
-      services_.backend != nullptr && services_.backend->tp_rank_zero()
-          ? services_.backend
-          : nullptr);
+  TpPairWatch pair_watch(services_.backend != nullptr &&
+                                 services_.backend->tp_rank_zero()
+                             ? services_.backend
+                             : nullptr);
   // Releasing model state on a lost device crashes; the kernel reclaims it.
   // The backend is checked as well: an external SIGTERM can stop the server
   // after the scheduler records the loss but before a request fires the hook.

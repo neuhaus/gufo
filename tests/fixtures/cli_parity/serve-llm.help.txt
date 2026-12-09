@@ -63,6 +63,18 @@ Logging:
       --log-level <LEVEL>  Log verbosity: error, warn, info or debug (default: info)
   -v, --verbose            Shorthand for --log-level=debug
 
+TP2:
+      --tp-world-size <N>         Qwen3.8-Flash-Next TP world size (1 or 2)
+      --tp-rank <N>               TP rank (0 or 1)
+      --tp-bootstrap-host <HOST>  Rank-1 address of the rank-0 RDMA bootstrap
+      --tp-bootstrap-port <N>     TCP bootstrap port (default: 18515)
+      --tp-control-port <N>       TCP worker control port (default: 18516)
+      --tp-control-token <TOKEN>  Shared token for TP worker authentication
+      --tp-device <N>             HIP device index
+      --tp-rdma-device <NAME>     RDMA device (default: the host's only one)
+      --tp-rdma-port <N>          RDMA device port (default: 1)
+      --tp-gid-index <N>          RDMA GID index (default: 0 on InfiniBand, the port's RoCE v2 GID on RoCE)
+
 Server:
   -i, --host <IP>              Bind address
   -p, --port <N>               Port to listen on

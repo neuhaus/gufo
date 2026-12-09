@@ -350,8 +350,8 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
           (config.cache_disk_directory.empty() ? "off" : "enabled") +
           served_names,
       provider_uses_hip);
-  if (int worker_exit = 0; RunTpWorkerIfRankOne(config.tp, *backend,
-                                                &worker_exit)) {
+  if (int worker_exit = 0;
+      RunTpWorkerIfRankOne(config.tp, *backend, &worker_exit)) {
     return ServeResult{.exit_code = worker_exit};
   }
   return std::nullopt;

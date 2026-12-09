@@ -128,7 +128,8 @@ bool PrepareTpConfig(const TpServeOptions& opts, TextTpConfig* out,
 }
 
 TpPeerStoreWarmer::TpPeerStoreWarmer(
-    const TpServeOptions& opts, const std::filesystem::path& cache_disk_directory,
+    const TpServeOptions& opts,
+    const std::filesystem::path& cache_disk_directory,
     std::size_t cache_disk_bytes) {
 #if defined(GUFO_HAS_TP2_CONTROL)
   // Rank 1 recovers its disk mirror after the model loads, one header read per
@@ -168,16 +169,15 @@ void TpPeerStoreWarmer::Stop() {
 #endif
 }
 
-bool RunTpWorkerIfRankOne(const TpServeOptions& opts,
-                          InferenceBackend& backend, int* exit_code) {
+bool RunTpWorkerIfRankOne(const TpServeOptions& opts, InferenceBackend& backend,
+                          int* exit_code) {
 #if defined(ENGINE_ENABLE_HIP)
   if (opts.IsRankOne()) {
     std::string worker_error;
     if (!backend.run_worker(&worker_error)) {
       // As rank 0 does on a lost pair, skip teardown: it could wait on an
       // exchange the peer never ends.
-      Logger::Error("server",
-                            "event=tp_worker_failed reason=" + worker_error);
+      Logger::Error("server", "event=tp_worker_failed reason=" + worker_error);
       // Rank 0's disk entries may refer to halves still being written; the
       // writes touch only local files, so they cannot hang on the peer.
       if (!backend.flush_tp_store(std::chrono::seconds(5))) {
@@ -214,7 +214,7 @@ TpPairWatch::TpPairWatch(std::shared_ptr<InferenceBackend> backend) {
         continue;
       }
       Logger::Error("server",
-                            "event=tp_pair_lost action=exit reason=" + failure);
+                    "event=tp_pair_lost action=exit reason=" + failure);
       std::this_thread::sleep_for(std::chrono::seconds(1));
       std::cerr.flush();
       std::fflush(nullptr);

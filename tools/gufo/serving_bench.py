@@ -377,7 +377,7 @@ def run_request(
     payload.update({
         **benchmark_sampling(temperature, endpoint_profile),
         "stream": stream,
-    }
+    })
     if stream:
         payload["stream_options"] = {"include_usage": True}
     if cache_prompt is not None:
