@@ -547,8 +547,13 @@ On both hosts, from one commit (record it and the binary hash):
    against 54–57). Under `rocprofv3` kernel tracing, which serializes the
    queues, both builds ran steadily at 50 tok/s, so the time is probably spent
    waiting in the exchange (a late send, one rank arriving late, or the link)
-   rather than in kernels. Next: per-dispatch timestamps of each layer's
-   exchange wait on both ranks during a slow request, without serializing.
+   rather than in kernels. All slow requests came within the first three
+   after a server start; at Gen3, v0.39 opened all four starts with a slow
+   first request and the merge none, and 40 merge decodes on two later starts
+   ran 56.9–58.0 tok/s. A Bluetooth reset loop on both hosts (2.8 USB resets/s,
+   since disabled) made no difference (0.5%). Next: compare what each build
+   still does in the first seconds after `ready` (page release, reclaim and
+   compaction counters, SSD writeback) against the slow first request.
 ## ROCm 10.1 upstream integration
 
 The integration through upstream `eb1d52e6` (#894) uses the pinned ROCm 10.1 toolchain.
@@ -839,6 +844,39 @@ the new Rust toolchain):
   `thunderbolt_ibverbs` (0.4.0.dk15) was reloaded, and did not recur in
   nine starts of either build after that.
 
-Still open for the release: `bench_tp2.py` on Gen3 links against
-`v0.39.0-rdma`, the TP2 functional suites, Q4, the nixbox PR check, and the
-intermittent decode stalls ([Open](#open), item 9).
+Gen3 qualification (December 9, both USB4 links at 20 Gb/s x2,
+`bench_tp2.py` against production `rdma` `4541e060`, same harness, back to
+back):
+
+| Workload | `v0.41.0` merge | `4541e060` |
+|---|---|---|
+| Q4 MTP greedy (2 runs) | 89.1 / 83.7 tok/s | 81.0 / 81.2 tok/s |
+| Q4 MTP sampled | 63.6 / 59.5 | 54.7 / 59.9 |
+| Q4 C4 MTP | 127.9 / 133.8 | 127.7 / 123.2 |
+| Q4 AR greedy | 41.4 | 39.5 |
+| Q4 prefill 4K / 16K / 32K | 1965 / 2106 / 2250 | 1996 / 2106 / 2221 |
+| Q8 MTP greedy, 12 runs (median) | 73.0–75.3 (74.2) | 69.0–75.2 (73.3) |
+| Q8 MTP sampled | 63.5 | 56.9 |
+| Q8 C4 MTP | 112.3 | 112.1 |
+| Q8 AR greedy | 37.4 | 34.8 |
+| Q8 prefill 4K / 16K / 32K | 1813 / 1955 / 2183 | 1750 / 1879 / 2052 |
+| Q8 disk restore (16,404 tokens) | 131 ms, ready 49 s | 126 ms, ready 48 s |
+
+Greedy outputs are bit-identical to `v0.39.0-rdma` (Q4 `d7990aa3478e925d`,
+Q8 `011196ea49ecbc8b`, C4 and disk restore `9aefc3cdb2889b4b`, AR and MTP).
+Seeded sampled outputs change on purpose: upstream #1550 verifies sampled MTP
+drafts as a block (Sun et al.) instead of token by token, which draws
+differently and keeps more drafts (Q4 115/148 against 109/152). The new
+references are Q4 `b99b14af0722d9b9` and Q8 `360a4257eb9c2bd1`; TP2 reaches
+`VerifyMtpBlock` through the shared engine unchanged. A single Q8 greedy run
+of 66.2 tok/s in the first pass did not repeat in twelve alternating runs.
+v0.39 started every one of its four Q8 starts with a slow first request
+(69.0–71.8 tok/s); the merge did not (74.0–74.4).
+
+Replugging a cable for Gen3 left misty's rails stopped ("unexpected credit
+release"); every start then failed on rank 1 with `ibv_create_qp failed`
+until `thunderbolt_ibverbs` was reloaded on both hosts. Reload the module
+after any replug.
+
+Still open for the release: the TP2 functional suites, the nixbox PR check
+and the pinned `check-format.py`.
