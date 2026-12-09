@@ -61,7 +61,7 @@ it reaches 44 Gbit/s one way. Load it with an IPv4 address on its
 
 ```sh
 sudo ip link add tbv0 type dummy
-sudo ip addr add 10.77.0.1/24 dev tbv0 && sudo ip link set tbv0 up   # .2 on rank 1
+sudo ip addr add <RANK_ADDRESS>/24 dev tbv0 && sudo ip link set tbv0 up   # one subnet, one address per rank
 sudo modprobe thunderbolt_ibverbs profile=linux_perf tbnet=prefer_rdma \
   bind_services=1 allocate_rings=1 start_rings=1 negotiate_native=1 \
   enable_tunnels=1 lanes=2 register_verbs=1 roce_netdev=tbv0 \
@@ -110,7 +110,7 @@ Both ranks must run the same Gufo build (bootstrap wire version 8) and agree on
 the driver mode, or the pair falls back to host windows.
 
 `qwen38_flash_next_tp_batched_probe --allreduce-bench N` times the exchange,
-checks every sum exactly and prints the transport. fuzzy/misty, two USB4
+checks every sum exactly and prints the transport. box1/box2, two USB4
 cables, p50 of 1000 exchanges per size, alternating runs, all sums verified:
 
 | Rows | Host windows (write) | Device windows (send, credits, direct post) |
@@ -724,7 +724,7 @@ stalls, and `hipMemcpy2D`, plus `kReaders = 16` oversubscribing NVMe queues.
     `57.36`, C4 MTP `116.49`, Prefill `1750/1878/2055`; Q4 AR `42.25–42.81`,
     MTP `86.33–86.93`, sampled `60.03–60.08`, C4 MTP `126.71–131.10`, Prefill
     `1966–1983/2113–2114/2218–2224`).
-  - On `misty`'s Kingston NVMe (`/opt`), reading aged Sep 25 data vs a fresh
+  - On box2's Kingston NVMe (`/opt`), reading aged Sep 25 data vs a fresh
     1 GiB `O_DIRECT` copy measured `349 MB/s` vs `5,173 MB/s` (1 thread) /
     `5,762 MB/s` (4 threads), confirming old-cell LDPC retry throttling;
     keeping rank 1 diskless during `mode=rank0_reads` avoids the slow
@@ -873,7 +873,7 @@ of 66.2 tok/s in the first pass did not repeat in twelve alternating runs.
 v0.39 started every one of its four Q8 starts with a slow first request
 (69.0–71.8 tok/s); the merge did not (74.0–74.4).
 
-Replugging a cable for Gen3 left misty's rails stopped ("unexpected credit
+Replugging a cable for Gen3 left box2's rails stopped ("unexpected credit
 release"); every start then failed on rank 1 with `ibv_create_qp failed`
 until `thunderbolt_ibverbs` was reloaded on both hosts. Reload the module
 after any replug.
