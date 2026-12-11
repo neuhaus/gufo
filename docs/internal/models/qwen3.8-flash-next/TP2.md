@@ -551,9 +551,19 @@ On both hosts, from one commit (record it and the binary hash):
    after a server start; at Gen3, v0.39 opened all four starts with a slow
    first request and the merge none, and 40 merge decodes on two later starts
    ran 56.9–58.0 tok/s. A Bluetooth reset loop on both hosts (2.8 USB resets/s,
-   since disabled) made no difference (0.5%). Next: compare what each build
-   still does in the first seconds after `ready` (page release, reclaim and
-   compaction counters, SSD writeback) against the slow first request.
+   since disabled) made no difference (0.5%). On December 11 (Gen3, both
+   cables 20 Gb/s x2, no driver errors), two more merge starts ran 60 decodes
+   at 55.6–58.4 tok/s, the first requests at 55.6 and 57.5. The merge has not
+   had a slow request in any Gen3 start so far. Sampling every gufo thread
+   and the thunderbolt interrupts every 100 ms on both hosts showed two
+   exchange threads per rank spinning at about 100% of a CPU. They moved
+   between a few cores (CPUs 3/19, 6/22 and 7/23, sibling pairs), and
+   irqbalance moved the USB4 interrupts between cores. No placement was slower
+   than another, so thread or interrupt placement alone does not cause the
+   stall. Next: compare what each build still does in the first seconds
+   after `ready` (page release, reclaim and compaction counters, SSD
+   writeback) against the slow first request, recording thread and interrupt
+   placement with it.
 ## ROCm 10.1 upstream integration
 
 The integration through upstream `eb1d52e6` (#894) uses the pinned ROCm 10.1 toolchain.
