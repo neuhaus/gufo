@@ -1168,7 +1168,8 @@ private:
   }
 
   /// Chooses the GID: the configured one, else 0 on InfiniBand and the port's
-  /// RoCE v2 GID on RoCE. RoCE uses only RoCE v2.
+  /// RoCE v2 GID on RoCE. A configured index on RoCE may name any GID but a
+  /// RoCE v1 one.
   [[nodiscard]] bool SelectGid(const ibv_port_attr& port, std::string* error) {
     const bool roce = port.link_layer == IBV_LINK_LAYER_ETHERNET;
     std::uint32_t index = config_.gid_index.value_or(0);

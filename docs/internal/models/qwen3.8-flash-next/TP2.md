@@ -46,7 +46,8 @@ The link uses port 1 of the host's only RDMA device; `--tp-rdma-device NAME`
 and `--tp-rdma-port N` choose another. On InfiniBand it uses GID 0; on RoCE
 (an Ethernet link layer) the port's RoCE v2 GID, preferring its IPv4 address's
 GID. `--tp-gid-index` overrides that, and is needed when the port has several
-candidates. Both ranks must use the same link layer. Each rank logs its choice as
+candidates. An explicit index may name any GID but a RoCE v1 one, for a
+device whose native GID is InfiniBand-typed on an Ethernet port. Both ranks must use the same link layer. Each rank logs its choice as
 `event=rdma_ready`. RoCE v2 is qualified over USB4 only.
 
 ### USB4
