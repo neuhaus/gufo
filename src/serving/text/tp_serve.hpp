@@ -7,6 +7,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "src/serving/text/inference_backend.hpp"
 
@@ -19,7 +20,7 @@ struct TpServeOptions {
   std::uint32_t tp_device = 0;
   std::string tp_rdma_device;
   std::uint32_t tp_rdma_port = 1;
-  std::int64_t tp_gid_index = -1;
+  std::vector<std::uint8_t> tp_gid_indices;
   std::uint32_t tp_bootstrap_port = 18515;
   std::uint32_t tp_control_port = 18516;
   std::string tp_bootstrap_host;

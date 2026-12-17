@@ -50,12 +50,37 @@ candidates. An explicit index may name any GID but a RoCE v1 one, for a
 device whose native GID is InfiniBand-typed on an Ethernet port. Both ranks must use the same link layer. Each rank logs its choice as
 `event=rdma_ready`. RoCE v2 is qualified over USB4 only.
 
+### Multi-rail RDMA
+
+List up to eight distinct devices in the same link order on both ranks.
+For two RoCE v2 links on separate /24 subnets, add these options to each
+command, adjusting device names and GID indices for that host.
+
+```sh
+--tp-rdma-device rocep101s0f0,rocep101s0f1 --tp-gid-index 3,3
+```
+
+The first devices pair with each other, then the second devices, and so on.
+Use the same device count on both ranks. Omit `--tp-gid-index` for automatic
+selection on each device or give one index per device. `--tp-rdma-port`
+applies to all devices. An empty device list selects the host's only device.
+
+At startup the ranks drop a pair if either end fails to open or activate.
+With one pair left, Gufo uses the single-device path. With none, startup
+fails. Check `event=rdma_ready` for `rails=N`, each device's link, GID index
+and MTU, and `fallback_from` when a pair was dropped.
+
+Each collective and each bulk chunk uses one rail, selected by
+`operation_id % rails` in surviving list order. The ranks share the same
+window rotation across rails and register each window with every protection
+domain. A single exchange uses only one link's bandwidth.
+
 ### USB4
 
 Two Strix Halo hosts linked by USB4 cables can run TP2 without network cards:
 [thunderbolt-ibverbs](https://github.com/neuhaus/donnerkeule) (`main`)
 turns each cable's DMA rings into RoCE v2 RDMA devices. Its write striping
-spreads Gufo's single QP over every ring of every cable to the other host;
+spreads each Gufo QP over every ring of every cable to the other host;
 without it a QP stays on one ring (about 10 Gbit/s). With two 40 Gb/s cables
 it reaches 44 Gbit/s one way. Load it with an IPv4 address on its
 `roce_netdev` (a dummy netdev will do) and pick any of its devices:
@@ -107,7 +132,7 @@ posted windows arm SEND credits, and the sender skips the per-exchange PREPARE
 round trip. The stock driver refuses `ibv_reg_dmabuf_mr`, so Gufo logs
 `windows=host_write (ibv_reg_dmabuf_mr: Operation not supported)` and runs as
 before; the driver mode never changes results, only exchange latency.
-Both ranks must run the same Gufo build (bootstrap wire version 8) and agree on
+Both ranks must run the same Gufo build (bootstrap wire version 9) and agree on
 the driver mode, or the pair falls back to host windows.
 
 `qwen38_flash_next_tp_batched_probe --allreduce-bench N` times the exchange,
@@ -272,7 +297,7 @@ The ranks agree on the placement during the bootstrap and log it in
 registration, both keep the host windows and writes with immediate data of the
 sections above and log `windows=host_write (reason)`, for example
 `ibv_reg_dmabuf_mr: Operation not supported` on the stock USB4 driver. No option
-selects it. The bootstrap's wire version is 8: a rank running an older build
+selects it. The bootstrap's wire version is 9: a rank running an older build
 refuses to pair, so **both hosts must run the same build**.
 
 **Waiting.** An exchange finishes when the peer's partial has arrived and this

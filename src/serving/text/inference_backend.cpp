@@ -751,7 +751,12 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                 .bootstrap_port = impl_->tp.bootstrap_port,
                 .rdma_device = impl_->tp.rdma_device,
                 .rdma_port = impl_->tp.rdma_port,
-                .gid_index = impl_->tp.gid_index};
+                .gid_index = std::nullopt};
+  if (impl_->tp.gid_indices.size() == 1) {
+    options.tp.gid_index = impl_->tp.gid_indices.front();
+  } else {
+    options.tp.gid_indices = impl_->tp.gid_indices;
+  }
   report(0.05, "Loading weights");
   auto runner = provider->create(options, error);
   if (runner == nullptr) {
@@ -1268,10 +1273,9 @@ InferenceBackend::start_chat(const ChatRequest& request, std::size_t max_tokens,
       source.reasoning =
           state->scheduler->runner().InitialOutputState(request) ==
           TextGenerationBackend::InitialOutputState::kReasoning;
-      source.history_tool_calls =
-          std::ranges::any_of(request.messages, [](const auto& message) {
-            return !message.tool_calls.empty();
-          });
+      source.history_tool_calls = std::ranges::any_of(
+          request.messages,
+          [](const auto& message) { return !message.tool_calls.empty(); });
     }
     return impl_->StartTpRequest(
         state, std::move(prompt->tokens), max_tokens, effective_sampling,

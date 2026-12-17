@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/rocm/communicator.hpp"
 
@@ -18,23 +19,24 @@ struct IbrverbsConfig {
   std::uint16_t bootstrap_port{18515};
   /// HIP device index.
   std::uint32_t device_index{0};
-  /// RDMA device (HCA) name; empty selects the host's only one.
+  /// Comma-separated RDMA device names; empty selects the host's only one.
   std::string rdma_device;
   std::uint32_t rdma_port{1};
   /// GID table index; unset uses 0 on InfiniBand and, on RoCE, the port's
   /// RoCE v2 GID (see SelectRoceV2Gid).
   std::optional<std::uint32_t> gid_index;
+  /// For multiple comma-separated devices, one index per device in list
+  /// order, or empty for automatic selection. Leave gid_index unset.
+  std::vector<std::uint8_t> gid_indices{};
 };
 
 /// Creates a two-rank RC communicator over native InfiniBand or RoCE v2; both
-/// ranks must use the same link layer. Each exchange is one RDMA write with
-/// immediate data of a header and the partial into the peer's next receive
-/// window; completions arrive through an event-driven completion channel,
-/// and the bootstrap socket stays open only to detect a lost peer. Overlapped
-/// exchanges run on a background thread. Both processes map the same fixed
-/// send and receive windows. Callers must bind the same control scope before
-/// model execution; every collective carries and validates its operation
-/// ordinal.
+/// ends of each rail must use the same link layer. Each exchange uses one
+/// rail, writing a header and partial into a host window or sending the
+/// partial into a posted GPU window. The bootstrap socket stays open to
+/// detect a lost peer. Overlapped exchanges run on a background thread.
+/// Callers bind the same control scope before model execution. Every
+/// collective carries and validates its operation ordinal.
 [[nodiscard]] std::shared_ptr<Communicator> CreateIbrverbsCommunicator(
     const IbrverbsConfig& config, std::string* error_msg);
 

@@ -11,7 +11,14 @@ namespace {
 
 using gufo::models::qwen4exp::distributed::RdmaGidEntry;
 using gufo::models::qwen4exp::distributed::RdmaGidType;
+using gufo::models::qwen4exp::distributed::RdmaRail;
 using gufo::models::qwen4exp::distributed::SelectRoceV2Gid;
+
+static_assert(RdmaRail(7, 1) == 0);
+static_assert(RdmaRail(0, 2) == 0 && RdmaRail(1, 2) == 1 &&
+              RdmaRail(2, 2) == 0);
+static_assert(RdmaRail(4, 3) == 1 && RdmaRail(7, 8) == 7);
+static_assert(RdmaRail(1ULL << 32, 3) == 1);
 
 void Require(bool condition, const char* message) {
   if (!condition) {

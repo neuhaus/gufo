@@ -65,7 +65,7 @@ struct TextTpConfig {
   std::uint16_t bootstrap_port{0};
   std::string rdma_device;
   std::uint32_t rdma_port{1};
-  std::optional<std::uint32_t> gid_index;
+  std::vector<std::uint8_t> gid_indices{};
   /// Filled at load; the ranks compare them in their handshake.
   std::uint32_t max_draft_tokens{0};
   bool yarn{false};

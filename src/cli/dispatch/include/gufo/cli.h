@@ -261,7 +261,7 @@ typedef struct GufoCliServeLlm {
   GufoCliUnsigned tp_rdma_port;
   GufoCliUnsigned tp_bootstrap_port;
   GufoCliUnsigned tp_control_port;
-  GufoCliSigned tp_gid_index;
+  GufoCliBytes tp_gid_indices; /* One byte per device, empty for automatic. */
   GufoCliBytes tp_bootstrap_host;
   GufoCliBytes tp_control_token;
   GufoCliBytes tp_rdma_device;

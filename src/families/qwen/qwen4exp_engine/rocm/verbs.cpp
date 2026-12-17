@@ -42,7 +42,8 @@ namespace gufo::models::qwen4exp::rocm {
 namespace {
 
 constexpr std::uint32_t kWireMagic = 0x47554654U;  // "GUFT"
-constexpr std::uint32_t kWireVersion = 8;
+constexpr std::uint32_t kWireVersion = 9;
+constexpr std::size_t kMaxRails = 8;
 constexpr std::uint32_t kPlacementMagic = 0x4755504CU;   // "GUPL"
 constexpr std::uint32_t kCollectiveMagic = 0x47554348U;  // "GUCH"
 constexpr std::uint32_t kCollectiveVersion = 5;
@@ -180,57 +181,17 @@ struct GpuWindows {
   struct Window {
     void* device{nullptr};
     int fd{-1};
-    ibv_mr* mr{nullptr};
   };
   std::array<Window, kWindows> windows{};
 
   [[nodiscard]] std::uint8_t* Device(std::uint64_t operation_id) const {
     return static_cast<std::uint8_t*>(windows[operation_id % kWindows].device);
   }
-  [[nodiscard]] std::uint32_t Lkey(std::uint64_t operation_id) const {
-    return windows[operation_id % kWindows].mr->lkey;
-  }
 
-  [[nodiscard]] bool Allocate(ibv_pd* pd, std::size_t window_bytes, int access,
-                              std::string* error) {
-    for (Window& window : windows) {
-      // Uncached: the NIC reads what the stage kernel wrote and the add reads
-      // what the NIC placed, with no cache between them.
-      if (hipExtMallocWithFlags(&window.device, window_bytes,
-                                hipDeviceMallocUncached) != hipSuccess ||
-          window.device == nullptr) {
-        window.device = nullptr;
-        SetError(error, "uncached exchange window allocation failed");
-        return false;
-      }
-      if (hipMemset(window.device, 0, window_bytes) != hipSuccess ||
-          hipDeviceSynchronize() != hipSuccess ||
-          hipMemGetHandleForAddressRange(
-              &window.fd, reinterpret_cast<hipDeviceptr_t>(window.device),
-              window_bytes, hipMemRangeHandleTypeDmaBufFd, 0) != hipSuccess ||
-          window.fd < 0) {
-        window.fd = -1;
-        SetError(error, "exchange window DMA-BUF export failed");
-        return false;
-      }
-      window.mr = ibv_reg_dmabuf_mr(
-          pd, 0, window_bytes, reinterpret_cast<std::uint64_t>(window.device),
-          window.fd, access);
-      if (window.mr == nullptr) {
-        SetError(error,
-                 "ibv_reg_dmabuf_mr: " + std::string(std::strerror(errno)));
-        return false;
-      }
-    }
-    return true;
-  }
+  using Registrations = std::array<ibv_mr*, kWindows>;
 
   void Release() noexcept {
     for (Window& window : windows) {
-      if (window.mr != nullptr) {
-        (void)ibv_dereg_mr(window.mr);
-        window.mr = nullptr;
-      }
       if (window.fd >= 0) {
         (void)::close(window.fd);
         window.fd = -1;
@@ -489,11 +450,67 @@ struct Wire {
   std::uint32_t recv_rkey{0};
 };
 
-/// Exchanged first: both ranks use device windows only if both can.
+/// Keep the size of the version 8 greeting so even an old peer replies
+/// before we check the version. The count is before dropping failed pairs.
 struct Placement {
   std::uint32_t magic{kPlacementMagic};
   std::uint32_t version{kWireVersion};
-  std::uint32_t gpu_windows{0};
+  std::uint32_t rail_count{0};
+};
+
+/// The windows are shared, but keys and completions belong to one PD/QP.
+struct Rail {
+  Rail() = default;
+  Rail(const Rail&) = delete;
+  Rail& operator=(const Rail&) = delete;
+  ~Rail() {
+    if (qp) {
+      (void)ibv_destroy_qp(qp);
+    }
+    ReleaseGpu();
+    if (send_mr) {
+      (void)ibv_dereg_mr(send_mr);
+    }
+    if (recv_mr) {
+      (void)ibv_dereg_mr(recv_mr);
+    }
+    if (cq) {
+      (void)ibv_destroy_cq(cq);
+    }
+    if (channel) {
+      (void)ibv_destroy_comp_channel(channel);
+    }
+    if (pd) {
+      (void)ibv_dealloc_pd(pd);
+    }
+    if (context) {
+      (void)ibv_close_device(context);
+    }
+  }
+
+  void ReleaseGpu() noexcept {
+    for (auto* mrs : {&send_gpu, &recv_gpu}) {
+      for (auto& mr : *mrs) {
+        if (mr) {
+          (void)ibv_dereg_mr(std::exchange(mr, nullptr));
+        }
+      }
+    }
+  }
+
+  std::string name;
+  ibv_context* context{nullptr};
+  ibv_pd* pd{nullptr};
+  ibv_comp_channel* channel{nullptr};
+  ibv_cq* cq{nullptr};
+  ibv_qp* qp{nullptr};
+  ibv_mr* send_mr{nullptr};
+  ibv_mr* recv_mr{nullptr};
+  GpuWindows::Registrations send_gpu{};
+  GpuWindows::Registrations recv_gpu{};
+  Wire local{};
+  Wire remote{};
+  ibv_mtu mtu{IBV_MTU_256};
 };
 
 struct CollectiveHeader {
@@ -530,35 +547,7 @@ public:
       SetError(error, "hipSetDevice for verbs communicator failed");
       return false;
     }
-    if (!OpenDevice(error)) {
-      return false;
-    }
-    pd_ = ibv_alloc_pd(context_);
-    if (pd_ == nullptr) {
-      SetError(error, "ibv_alloc_pd failed");
-      return false;
-    }
-    completion_channel_ = ibv_create_comp_channel(context_);
-    cq_ = ibv_create_cq(context_, 16, nullptr, completion_channel_, 0);
-    if (cq_ == nullptr) {
-      SetError(error, "ibv_create_cq failed");
-      return false;
-    }
-
-    ibv_port_attr port{};
-    if (ibv_query_port(context_, Port(), &port) != 0 ||
-        port.state != IBV_PORT_ACTIVE) {
-      SetError(error, "RDMA port " + std::to_string(config_.rdma_port) +
-                          " of " + device_name_ + " is not active");
-      return false;
-    }
-    if (port.link_layer != IBV_LINK_LAYER_INFINIBAND &&
-        port.link_layer != IBV_LINK_LAYER_ETHERNET) {
-      SetError(error, "RDMA port link layer is neither InfiniBand nor RoCE");
-      return false;
-    }
-    link_layer_ = port.link_layer;
-    if (!SelectGid(port, error)) {
+    if (!OpenRails(error)) {
       return false;
     }
 
@@ -582,13 +571,6 @@ public:
     }
     wait_ticks_ = static_cast<std::uint64_t>(clock_khz) * 1000 * kWaitSeconds;
 
-    // Device windows when the RDMA device can register DMA-BUF memory, on both
-    // ranks; otherwise mapped host windows. The choice needs no option: a
-    // device without DMA-BUF support refuses the registration.
-    const bool local_gpu = send_gpu_.Allocate(pd_, kWindowBytes, kGpuSendAccess,
-                                              &gpu_unavailable_) &&
-                           recv_gpu_.Allocate(pd_, kWindowBytes, kGpuRecvAccess,
-                                              &gpu_unavailable_);
     Socket control = config_.rank == 0
                          ? Socket::Listen(config_.bootstrap_host,
                                           config_.bootstrap_port, error)
@@ -597,19 +579,45 @@ public:
     if (!control.valid()) {
       return false;
     }
-    const Placement local_placement{.gpu_windows = local_gpu ? 1U : 0U};
+    const Placement local_placement{
+        .rail_count = static_cast<std::uint32_t>(rails_.size())};
     Placement remote_placement{};
     if (!control.SendAll(&local_placement, sizeof(local_placement), error) ||
         !control.RecvAll(&remote_placement, sizeof(remote_placement), error)) {
       return false;
     }
     if (remote_placement.magic != kPlacementMagic ||
-        remote_placement.version != kWireVersion ||
-        remote_placement.gpu_windows > 1) {
-      SetError(error, "verbs window placement metadata is invalid");
+        remote_placement.version != kWireVersion) {
+      SetError(error, "verbs bootstrap wire version mismatch: expected " +
+                          std::to_string(kWireVersion) + ", got " +
+                          std::to_string(remote_placement.version) +
+                          ". Run the same Gufo build on both ranks");
       return false;
     }
-    gpu_windows_ = local_gpu && remote_placement.gpu_windows != 0;
+    if (remote_placement.rail_count != local_placement.rail_count) {
+      SetError(error,
+               "verbs bootstrap rail count mismatch: local=" +
+                   std::to_string(local_placement.rail_count) +
+                   " peer=" + std::to_string(remote_placement.rail_count));
+      return false;
+    }
+    if (!KeepCommonRails(control, error)) {
+      return false;
+    }
+
+    // Allocate/export once. Every active PD on both hosts must import all
+    // windows, otherwise use mapped host windows on every rail.
+    const std::uint32_t local_gpu =
+        SetupGpuWindows(send_gpu_, true, &gpu_unavailable_) &&
+        SetupGpuWindows(recv_gpu_, false, &gpu_unavailable_);
+    std::uint32_t remote_gpu = 0;
+    if (!control.SendAll(&local_gpu, sizeof(local_gpu), error) ||
+        !control.RecvAll(&remote_gpu, sizeof(remote_gpu), error) ||
+        remote_gpu > 1) {
+      SetError(error, "verbs window placement exchange failed");
+      return false;
+    }
+    gpu_windows_ = local_gpu && remote_gpu != 0;
     if (local_gpu && !gpu_windows_) {
       gpu_unavailable_ = "the peer has no DMA-BUF windows";
     }
@@ -618,117 +626,31 @@ public:
       recv_device_ = recv_gpu_.windows[0].device;
       data_offset_ = 0;
     } else {
+      for (auto& rail : rails_) {
+        rail->ReleaseGpu();
+      }
       send_gpu_.Release();
       recv_gpu_.Release();
-      if (!SetupHostWindows(error)) {
+      if (!SetupHostWindows(error) || !KeepCommonRails(control, error)) {
         return false;
       }
     }
 
-    struct ibv_qp_init_attr init{};
-    init.send_cq = cq_;
-    init.recv_cq = cq_;
-    init.cap.max_send_wr = 16;
-    init.cap.max_recv_wr = 16;
-    init.cap.max_send_sge = 1;
-    init.cap.max_recv_sge = 1;
-    init.qp_type = IBV_QPT_RC;
-    init.sq_sig_all = 0;
-    qp_ = ibv_create_qp(pd_, &init);
-    if (qp_ == nullptr) {
-      SetError(error, "ibv_create_qp failed");
+    for (auto& rail : rails_) {
+      if (!control.SendAll(&rail->local, sizeof(Wire), error) ||
+          !control.RecvAll(&rail->remote, sizeof(Wire), error)) {
+        return false;
+      }
+      if (!ValidateWire(*rail, error)) {
+        return false;
+      }
+      if (!ConnectRail(*rail, &rail_error_)) {
+        rail.reset();
+      }
+    }
+    if (!KeepCommonRails(control, error)) {
       return false;
     }
-
-    struct ibv_qp_attr attr{};
-    attr.qp_state = IBV_QPS_INIT;
-    attr.pkey_index = 0;
-    attr.port_num = Port();
-    attr.qp_access_flags = kMemoryAccessFlags;
-    if (ibv_modify_qp(qp_, &attr,
-                      IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT |
-                          IBV_QP_ACCESS_FLAGS) != 0) {
-      SetError(error, "ibv_modify_qp INIT failed");
-      return false;
-    }
-
-    Wire local{};
-    local.rank = config_.rank;
-    local.world_size = config_.world_size;
-    local.qp_num = qp_->qp_num;
-    local.lid = port.lid;
-    local.mtu = static_cast<std::uint8_t>(port.active_mtu);
-    local.gid_index = gid_index_;
-    local.port_num = Port();
-    local.link_layer = static_cast<std::uint8_t>(port.link_layer);
-    local.sgid = local_sgid_;
-    if (!gpu_windows_) {
-      // The peer writes each partial into this rank's receive windows.
-      local.recv_address = reinterpret_cast<std::uint64_t>(recv_buffer_);
-      local.recv_rkey = recv_mr_->rkey;
-    }
-
-    if (!control.SendAll(&local, sizeof(local), error)) {
-      return false;
-    }
-    Wire remote{};
-    if (!control.RecvAll(&remote, sizeof(remote), error)) {
-      return false;
-    }
-    if (remote.magic != kWireMagic || remote.version != kWireVersion ||
-        remote.world_size != config_.world_size ||
-        remote.rank != 1U - config_.rank || remote.qp_num == 0 ||
-        remote.port_num == 0 || remote.link_layer != local.link_layer ||
-        remote.mtu < IBV_MTU_256 || remote.mtu > IBV_MTU_4096 ||
-        (gpu_windows_
-             ? remote.recv_address != 0 || remote.recv_rkey != 0
-             : remote.recv_address != kRecvAddress || remote.recv_rkey == 0)) {
-      SetError(error, "verbs bootstrap metadata is invalid");
-      return false;
-    }
-
-    const auto mtu = static_cast<ibv_mtu>(std::min(
-        static_cast<unsigned>(local.mtu), static_cast<unsigned>(remote.mtu)));
-    mtu_ = mtu;
-    attr = {};
-    attr.qp_state = IBV_QPS_RTR;
-    attr.path_mtu = mtu;
-    attr.dest_qp_num = remote.qp_num;
-    attr.rq_psn = 0;
-    attr.max_dest_rd_atomic = 1;
-    attr.min_rnr_timer = 12;
-    attr.ah_attr.dlid = remote.lid;
-    // RoCE v2 is routed over UDP/IP; InfiniBand stays within the subnet.
-    attr.ah_attr.grh.hop_limit =
-        link_layer_ == IBV_LINK_LAYER_ETHERNET ? 64 : 1;
-    attr.ah_attr.grh.sgid_index = local.gid_index;
-    attr.ah_attr.is_global = 1;
-    attr.ah_attr.port_num = Port();
-    std::memcpy(&attr.ah_attr.grh.dgid, &remote.sgid, sizeof(remote.sgid));
-    if (ibv_modify_qp(qp_, &attr,
-                      IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU |
-                          IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
-                          IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) !=
-        0) {
-      SetError(error, "ibv_modify_qp RTR failed");
-      return false;
-    }
-    attr = {};
-    attr.qp_state = IBV_QPS_RTS;
-    attr.sq_psn = 0;
-    attr.timeout = 14;
-    attr.retry_cnt = 7;
-    attr.rnr_retry = 7;
-    attr.max_rd_atomic = 1;
-    if (ibv_modify_qp(qp_, &attr,
-                      IBV_QP_STATE | IBV_QP_SQ_PSN | IBV_QP_TIMEOUT |
-                          IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
-                          IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
-      SetError(error, "ibv_modify_qp RTS failed");
-      return false;
-    }
-    remote_recv_address_ = remote.recv_address;
-    remote_recv_rkey_ = remote.recv_rkey;
     // Each exchange consumes a posted receive: a generic one for a write with
     // immediate data, or its own window's. Post them before the peer can be
     // told this rank is ready; every window is free before the first one.
@@ -740,9 +662,11 @@ public:
         ++next_window_receive_;
       }
     } else {
-      for (std::uint32_t i = 0; i < kPostedReceives; ++i) {
-        if (!PostReceive(error)) {
-          return false;
+      for (auto& rail : rails_) {
+        for (std::uint32_t i = 0; i < kPostedReceives; ++i) {
+          if (!PostReceive(*rail, error)) {
+            return false;
+          }
         }
       }
     }
@@ -771,22 +695,32 @@ public:
     return kWindowBytes - data_offset_;
   }
   [[nodiscard]] std::string Describe() const override {
-    return "rdma_device=" + device_name_ +
-           " port=" + std::to_string(config_.rdma_port) + " link=" +
-           (link_layer_ == IBV_LINK_LAYER_ETHERNET ? "roce_v2" : "infiniband") +
-           " gid_index=" + std::to_string(gid_index_) +
-           " mtu=" + std::to_string(128U << static_cast<unsigned>(mtu_)) +
-           (gpu_windows_ ? " windows=gpu_send"
-                         : " windows=host_write" +
-                               (gpu_unavailable_.empty()
-                                    ? std::string()
-                                    : " (" + gpu_unavailable_ + ")"));
+    std::string result = "rails=" + std::to_string(rails_.size());
+    for (const auto& rail : rails_) {
+      result +=
+          " rdma_device=" + rail->name +
+          " port=" + std::to_string(rail->local.port_num) + " link=" +
+          (rail->local.link_layer == IBV_LINK_LAYER_ETHERNET ? "roce_v2"
+                                                             : "infiniband") +
+          " gid_index=" + std::to_string(rail->local.gid_index) +
+          " mtu=" + std::to_string(128U << static_cast<unsigned>(rail->mtu));
+    }
+    if (rails_.size() < requested_) {
+      result += " fallback_from=" + std::to_string(requested_) + " (" +
+                (rail_error_.empty() ? "peer rail unavailable" : rail_error_) +
+                ")";
+    }
+    return result + (gpu_windows_ ? " windows=gpu_send"
+                                  : " windows=host_write" +
+                                        (gpu_unavailable_.empty()
+                                             ? std::string()
+                                             : " (" + gpu_unavailable_ + ")"));
   }
 
   [[nodiscard]] bool BeginOperation(std::uint64_t scope_id,
                                     std::string* error) override {
     std::lock_guard lock(mutex_);
-    if (qp_ == nullptr || control_ == nullptr) {
+    if (rails_.empty() || control_ == nullptr) {
       SetError(error, "verbs communicator is not initialized");
       return false;
     }
@@ -993,7 +927,7 @@ public:
                                   hipStream_t stream,
                                   std::string* error) override {
     std::lock_guard lock(mutex_);
-    if (qp_ == nullptr || control_ == nullptr) {
+    if (rails_.empty() || control_ == nullptr) {
       SetError(error, "verbs communicator is not initialized");
       return false;
     }
@@ -1115,8 +1049,224 @@ private:
     return static_cast<std::uint8_t>(config_.rdma_port);
   }
 
+  [[nodiscard]] Rail& RailFor(std::uint64_t operation_id) const {
+    return *rails_[distributed::RdmaRail(operation_id, rails_.size())];
+  }
+
+  [[nodiscard]] bool OpenRails(std::string* error) {
+    std::vector<std::string> names;
+    std::size_t begin = 0;
+    for (;;) {
+      const auto end = config_.rdma_device.find(',', begin);
+      const auto name = config_.rdma_device.substr(begin, end - begin);
+      if ((!config_.rdma_device.empty() && name.empty()) ||
+          names.size() == kMaxRails ||
+          std::find(names.begin(), names.end(), name) != names.end()) {
+        SetError(error, "expected up to 8 distinct nonempty RDMA device names");
+        return false;
+      }
+      names.push_back(name);
+      if (end == std::string::npos) {
+        break;
+      }
+      begin = end + 1;
+    }
+    requested_ = names.size();
+    if ((config_.gid_index &&
+         (requested_ != 1 || !config_.gid_indices.empty())) ||
+        (!config_.gid_indices.empty() &&
+         config_.gid_indices.size() != requested_)) {
+      SetError(error, "expected one GID index per RDMA device");
+      return false;
+    }
+    for (std::size_t i = 0; i < requested_; ++i) {
+      auto rail = std::make_unique<Rail>();
+      const auto gid =
+          config_.gid_indices.empty()
+              ? config_.gid_index
+              : std::optional<std::uint32_t>(config_.gid_indices[i]);
+      if (!OpenDevice(*rail, names[i], &rail_error_) ||
+          !SetupRail(*rail, gid, &rail_error_)) {
+        rail.reset();
+      }
+      rails_.push_back(std::move(rail));
+    }
+    if (std::all_of(rails_.begin(), rails_.end(),
+                    [](const auto& rail) { return !rail; })) {
+      SetError(error, rail_error_);
+      return false;
+    }
+    return true;
+  }
+
+  /// Drop a failed pair on both ranks before compacting. Comparing counts
+  /// alone could pair different subnets when different devices failed.
+  [[nodiscard]] bool KeepCommonRails(const Socket& control,
+                                     std::string* error) {
+    std::uint32_t mask = 0;
+    for (std::size_t i = 0; i < rails_.size(); ++i) {
+      if (rails_[i]) {
+        mask |= 1U << i;
+      }
+    }
+    std::uint32_t peer = 0;
+    if (!control.SendAll(&mask, sizeof(mask), error) ||
+        !control.RecvAll(&peer, sizeof(peer), error)) {
+      return false;
+    }
+    if (peer >= (1U << rails_.size())) {
+      SetError(error, "invalid verbs rail mask");
+      return false;
+    }
+    for (std::size_t i = 0; i < rails_.size(); ++i) {
+      if (!(peer & (1U << i))) {
+        rails_[i].reset();
+      }
+    }
+    std::erase(rails_, nullptr);
+    if (rails_.empty()) {
+      SetError(error, "no usable RDMA rail pair: " +
+                          (rail_error_.empty() ? "peer rail unavailable"
+                                               : rail_error_));
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool SetupRail(Rail& rail, std::optional<std::uint32_t> gid,
+                               std::string* error) {
+    rail.pd = ibv_alloc_pd(rail.context);
+    if (rail.pd == nullptr) {
+      SetError(error, "ibv_alloc_pd failed");
+      return false;
+    }
+    rail.channel = ibv_create_comp_channel(rail.context);
+    rail.cq = ibv_create_cq(rail.context, 16, nullptr, rail.channel, 0);
+    if (rail.cq == nullptr) {
+      SetError(error, "ibv_create_cq failed");
+      return false;
+    }
+
+    ibv_port_attr port{};
+    if (ibv_query_port(rail.context, Port(), &port) != 0 ||
+        port.state != IBV_PORT_ACTIVE) {
+      SetError(error, "RDMA port " + std::to_string(config_.rdma_port) +
+                          " of " + rail.name + " is not active");
+      return false;
+    }
+    if (port.link_layer != IBV_LINK_LAYER_INFINIBAND &&
+        port.link_layer != IBV_LINK_LAYER_ETHERNET) {
+      SetError(error, "RDMA port link layer is neither InfiniBand nor RoCE");
+      return false;
+    }
+    Wire& local = rail.local;
+    if (!SelectGid(rail, port, gid, error)) {
+      return false;
+    }
+
+    struct ibv_qp_init_attr init{};
+    init.send_cq = rail.cq;
+    init.recv_cq = rail.cq;
+    init.cap.max_send_wr = 16;
+    init.cap.max_recv_wr = 16;
+    init.cap.max_send_sge = 1;
+    init.cap.max_recv_sge = 1;
+    init.qp_type = IBV_QPT_RC;
+    init.sq_sig_all = 0;
+    rail.qp = ibv_create_qp(rail.pd, &init);
+    if (rail.qp == nullptr) {
+      SetError(error, "ibv_create_qp failed");
+      return false;
+    }
+
+    struct ibv_qp_attr attr{};
+    attr.qp_state = IBV_QPS_INIT;
+    attr.pkey_index = 0;
+    attr.port_num = Port();
+    attr.qp_access_flags = kMemoryAccessFlags;
+    if (ibv_modify_qp(rail.qp, &attr,
+                      IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT |
+                          IBV_QP_ACCESS_FLAGS) != 0) {
+      SetError(error, "ibv_modify_qp INIT failed");
+      return false;
+    }
+
+    local.rank = config_.rank;
+    local.world_size = config_.world_size;
+    local.qp_num = rail.qp->qp_num;
+    local.lid = port.lid;
+    local.mtu = static_cast<std::uint8_t>(port.active_mtu);
+    local.port_num = Port();
+    local.link_layer = static_cast<std::uint8_t>(port.link_layer);
+    return true;
+  }
+
+  [[nodiscard]] bool ValidateWire(const Rail& rail, std::string* error) const {
+    const Wire& local = rail.local;
+    const Wire& remote = rail.remote;
+    if (remote.magic != kWireMagic || remote.version != kWireVersion ||
+        remote.world_size != config_.world_size ||
+        remote.rank != 1U - config_.rank || remote.qp_num == 0 ||
+        remote.port_num == 0 || remote.link_layer != local.link_layer ||
+        remote.mtu < IBV_MTU_256 || remote.mtu > IBV_MTU_4096 ||
+        (gpu_windows_
+             ? remote.recv_address != 0 || remote.recv_rkey != 0
+             : remote.recv_address != kRecvAddress || remote.recv_rkey == 0)) {
+      SetError(error, "verbs bootstrap metadata is invalid for " + rail.name);
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool ConnectRail(Rail& rail, std::string* error) {
+    const Wire& local = rail.local;
+    const Wire& remote = rail.remote;
+    const auto mtu = static_cast<ibv_mtu>(std::min(
+        static_cast<unsigned>(local.mtu), static_cast<unsigned>(remote.mtu)));
+    rail.mtu = mtu;
+    struct ibv_qp_attr attr{};
+    attr.qp_state = IBV_QPS_RTR;
+    attr.path_mtu = mtu;
+    attr.dest_qp_num = remote.qp_num;
+    attr.rq_psn = 0;
+    attr.max_dest_rd_atomic = 1;
+    attr.min_rnr_timer = 12;
+    attr.ah_attr.dlid = remote.lid;
+    // RoCE v2 is routed over UDP/IP; InfiniBand stays within the subnet.
+    attr.ah_attr.grh.hop_limit =
+        local.link_layer == IBV_LINK_LAYER_ETHERNET ? 64 : 1;
+    attr.ah_attr.grh.sgid_index = local.gid_index;
+    attr.ah_attr.is_global = 1;
+    attr.ah_attr.port_num = Port();
+    std::memcpy(&attr.ah_attr.grh.dgid, &remote.sgid, sizeof(remote.sgid));
+    if (ibv_modify_qp(rail.qp, &attr,
+                      IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU |
+                          IBV_QP_DEST_QPN | IBV_QP_RQ_PSN |
+                          IBV_QP_MAX_DEST_RD_ATOMIC | IBV_QP_MIN_RNR_TIMER) !=
+        0) {
+      SetError(error, "ibv_modify_qp RTR failed");
+      return false;
+    }
+    attr = {};
+    attr.qp_state = IBV_QPS_RTS;
+    attr.sq_psn = 0;
+    attr.timeout = 14;
+    attr.retry_cnt = 7;
+    attr.rnr_retry = 7;
+    attr.max_rd_atomic = 1;
+    if (ibv_modify_qp(rail.qp, &attr,
+                      IBV_QP_STATE | IBV_QP_SQ_PSN | IBV_QP_TIMEOUT |
+                          IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY |
+                          IBV_QP_MAX_QP_RD_ATOMIC) != 0) {
+      SetError(error, "ibv_modify_qp RTS failed");
+      return false;
+    }
+    return true;
+  }
+
   /// Opens the configured RDMA device, or the host's only one.
-  [[nodiscard]] bool OpenDevice(std::string* error) {
+  [[nodiscard]] bool OpenDevice(Rail& rail, const std::string& device,
+                                std::string* error) {
     int count = 0;
     ibv_device** devices = ibv_get_device_list(&count);
     ibv_device* chosen = nullptr;
@@ -1124,14 +1274,13 @@ private:
     for (int i = 0; devices != nullptr && i < count; ++i) {
       const std::string name = ibv_get_device_name(devices[i]);
       names += (names.empty() ? "" : ", ") + name;
-      if (name == config_.rdma_device ||
-          (config_.rdma_device.empty() && count == 1)) {
+      if (name == device || (device.empty() && count == 1)) {
         chosen = devices[i];
       }
     }
     if (chosen != nullptr) {
-      device_name_ = ibv_get_device_name(chosen);
-      context_ = ibv_open_device(chosen);
+      rail.name = ibv_get_device_name(chosen);
+      rail.context = ibv_open_device(chosen);
     }
     if (devices != nullptr) {
       ibv_free_device_list(devices);
@@ -1139,22 +1288,21 @@ private:
     if (names.empty()) {
       SetError(error, "no RDMA device");
     } else if (chosen == nullptr) {
-      SetError(error, config_.rdma_device.empty()
-                          ? "several RDMA devices (" + names +
-                                "): choose one with --tp-rdma-device"
-                          : "RDMA device " + config_.rdma_device +
-                                " not found (have " + names + ")");
-    } else if (context_ == nullptr) {
+      SetError(error, device.empty() ? "several RDMA devices (" + names +
+                                           "): choose one with --tp-rdma-device"
+                                     : "RDMA device " + device +
+                                           " not found (have " + names + ")");
+    } else if (rail.context == nullptr) {
       SetError(error, "ibv_open_device failed");
     }
-    return context_ != nullptr;
+    return rail.context != nullptr;
   }
 
   /// Reads GID table entry `index`; false for an unset one.
-  [[nodiscard]] bool GidEntry(std::uint32_t index,
+  [[nodiscard]] bool GidEntry(const Rail& rail, std::uint32_t index,
                               distributed::RdmaGidEntry* entry) const {
     ibv_gid_entry gid{};
-    if (ibv_query_gid_ex(context_, Port(), index, &gid, 0) != 0) {
+    if (ibv_query_gid_ex(rail.context, Port(), index, &gid, 0) != 0) {
       return false;
     }
     entry->index = index;
@@ -1170,14 +1318,16 @@ private:
   /// Chooses the GID: the configured one, else 0 on InfiniBand and the port's
   /// RoCE v2 GID on RoCE. A configured index on RoCE may name any GID but a
   /// RoCE v1 one.
-  [[nodiscard]] bool SelectGid(const ibv_port_attr& port, std::string* error) {
+  [[nodiscard]] bool SelectGid(Rail& rail, const ibv_port_attr& port,
+                               std::optional<std::uint32_t> gid,
+                               std::string* error) {
     const bool roce = port.link_layer == IBV_LINK_LAYER_ETHERNET;
-    std::uint32_t index = config_.gid_index.value_or(0);
-    if (roce && !config_.gid_index.has_value()) {
+    std::uint32_t index = gid.value_or(0);
+    if (roce && !gid.has_value()) {
       std::vector<distributed::RdmaGidEntry> entries;
       for (int i = 0; i < port.gid_tbl_len; ++i) {
         distributed::RdmaGidEntry entry;
-        if (GidEntry(static_cast<std::uint32_t>(i), &entry)) {
+        if (GidEntry(rail, static_cast<std::uint32_t>(i), &entry)) {
           entries.push_back(entry);
         }
       }
@@ -1190,19 +1340,20 @@ private:
       // An explicit --tp-gid-index is the operator's choice: accept any GID
       // but RoCE v1. strix_nhi's native GID is IB-typed on an Ethernet port.
       distributed::RdmaGidEntry entry;
-      if (!GidEntry(index, &entry) ||
+      if (!GidEntry(rail, index, &entry) ||
           entry.type == distributed::RdmaGidType::kRoceV1) {
         SetError(error, "GID " + std::to_string(index) +
                             " is missing or a RoCE v1 GID of the RDMA port");
         return false;
       }
     }
-    if (ibv_query_gid(context_, Port(), static_cast<int>(index),
-                      &local_sgid_) != 0) {
+    if (index > std::numeric_limits<std::uint8_t>::max() ||
+        ibv_query_gid(rail.context, Port(), static_cast<int>(index),
+                      &rail.local.sgid) != 0) {
       SetError(error, "ibv_query_gid failed");
       return false;
     }
-    gid_index_ = static_cast<std::uint8_t>(index);
+    rail.local.gid_index = static_cast<std::uint8_t>(index);
     return true;
   }
 
@@ -1227,7 +1378,7 @@ private:
   /// communicator when the sequence cannot continue.
   [[nodiscard]] bool CheckExchange(const float* data, std::size_t bytes,
                                    std::string* error) {
-    if (qp_ == nullptr) {
+    if (rails_.empty()) {
       SetError(error, "verbs communicator is not initialized");
       return false;
     }
@@ -1284,6 +1435,47 @@ private:
     return gpu_windows_ ? hipMemcpyDeviceToDevice : hipMemcpyDeviceToHost;
   }
 
+  /// Register each window before allocating the next so a provider without
+  /// DMA-BUF support refuses the first one at minimal cost.
+  [[nodiscard]] bool SetupGpuWindows(GpuWindows& gpu, bool send,
+                                     std::string* error) {
+    for (std::size_t i = 0; i < kWindows; ++i) {
+      auto& window = gpu.windows[i];
+      // Uncached: the NIC reads what the stage kernel wrote and the add reads
+      // what the NIC placed, with no cache between them.
+      if (hipExtMallocWithFlags(&window.device, kWindowBytes,
+                                hipDeviceMallocUncached) != hipSuccess ||
+          window.device == nullptr) {
+        window.device = nullptr;
+        SetError(error, "uncached exchange window allocation failed");
+        return false;
+      }
+      if (hipMemset(window.device, 0, kWindowBytes) != hipSuccess ||
+          hipDeviceSynchronize() != hipSuccess ||
+          hipMemGetHandleForAddressRange(
+              &window.fd, reinterpret_cast<hipDeviceptr_t>(window.device),
+              kWindowBytes, hipMemRangeHandleTypeDmaBufFd, 0) != hipSuccess ||
+          window.fd < 0) {
+        window.fd = -1;
+        SetError(error, "exchange window DMA-BUF export failed");
+        return false;
+      }
+      for (auto& rail : rails_) {
+        auto& mrs = send ? rail->send_gpu : rail->recv_gpu;
+        mrs[i] = ibv_reg_dmabuf_mr(
+            rail->pd, 0, kWindowBytes,
+            reinterpret_cast<std::uint64_t>(window.device), window.fd,
+            send ? kGpuSendAccess : kGpuRecvAccess);
+        if (!mrs[i]) {
+          SetError(error,
+                   "ibv_reg_dmabuf_mr: " + std::string(std::strerror(errno)));
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
   /// Maps and registers the host windows, used without device windows.
   [[nodiscard]] bool SetupHostWindows(std::string* error) {
     if (!MapFixedBuffer(kSendAddress, kBufferBytes, &send_buffer_, error)) {
@@ -1308,11 +1500,18 @@ private:
       SetError(error, "exchange windows have no device mapping");
       return false;
     }
-    send_mr_ = ibv_reg_mr(pd_, send_buffer_, kBufferBytes, kMemoryAccessFlags);
-    recv_mr_ = ibv_reg_mr(pd_, recv_buffer_, kBufferBytes, kMemoryAccessFlags);
-    if (send_mr_ == nullptr || recv_mr_ == nullptr) {
-      SetError(error, "ibv_reg_mr for verbs buffers failed");
-      return false;
+    for (auto& rail : rails_) {
+      rail->send_mr =
+          ibv_reg_mr(rail->pd, send_buffer_, kBufferBytes, kMemoryAccessFlags);
+      rail->recv_mr =
+          ibv_reg_mr(rail->pd, recv_buffer_, kBufferBytes, kMemoryAccessFlags);
+      if (!rail->send_mr || !rail->recv_mr) {
+        rail_error_ = "ibv_reg_mr for verbs buffers failed on " + rail->name;
+        rail.reset();
+        continue;
+      }
+      rail->local.recv_address = reinterpret_cast<std::uint64_t>(recv_buffer_);
+      rail->local.recv_rkey = rail->recv_mr->rkey;
     }
     return true;
   }
@@ -1364,6 +1563,7 @@ private:
     if (gpu_windows_) {
       return TransferWindow(scope_id, operation_id, bytes, error);
     }
+    Rail& rail = RailFor(operation_id);
     const CollectiveHeader outgoing{
         .scope_id = scope_id,
         .operation_id = operation_id,
@@ -1374,7 +1574,7 @@ private:
     ibv_sge sge{};
     sge.addr = reinterpret_cast<std::uint64_t>(send);
     sge.length = static_cast<unsigned>(kDataOffset + bytes);
-    sge.lkey = send_mr_->lkey;
+    sge.lkey = rail.send_mr->lkey;
     ibv_send_wr wr{};
     wr.wr_id = kWriteTag | operation_id;
     wr.sg_list = &sge;
@@ -1382,10 +1582,10 @@ private:
     wr.send_flags = IBV_SEND_SIGNALED;
     wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
     wr.imm_data = htonl(static_cast<std::uint32_t>(operation_id));
-    wr.wr.rdma.remote_addr = remote_recv_address_ + window;
-    wr.wr.rdma.rkey = remote_recv_rkey_;
+    wr.wr.rdma.remote_addr = rail.remote.recv_address + window;
+    wr.wr.rdma.rkey = rail.remote.recv_rkey;
     ibv_send_wr* bad = nullptr;
-    if (ibv_post_send(qp_, &wr, &bad) != 0) {
+    if (ibv_post_send(rail.qp, &wr, &bad) != 0) {
       SetError(error, "ibv_post_send failed");
       return nullptr;
     }
@@ -1432,12 +1632,13 @@ private:
       }
       ++next_window_receive_;
     }
+    Rail& rail = RailFor(operation_id);
     const std::size_t length =
         (bytes + kGpuLengthAlign - 1) / kGpuLengthAlign * kGpuLengthAlign;
     ibv_sge sge{};
     sge.addr = reinterpret_cast<std::uint64_t>(SendWindow(operation_id));
     sge.length = static_cast<std::uint32_t>(length);
-    sge.lkey = send_gpu_.Lkey(operation_id);
+    sge.lkey = rail.send_gpu[operation_id % kWindows]->lkey;
     ibv_send_wr wr{};
     wr.wr_id = kWriteTag | operation_id;
     wr.sg_list = length != 0 ? &sge : nullptr;
@@ -1446,7 +1647,7 @@ private:
     wr.opcode = IBV_WR_SEND_WITH_IMM;
     wr.imm_data = htonl(ExchangeImmediate(scope_id, operation_id));
     ibv_send_wr* bad = nullptr;
-    if (ibv_post_send(qp_, &wr, &bad) != 0) {
+    if (ibv_post_send(rail.qp, &wr, &bad) != 0) {
       SetError(error, "ibv_post_send failed");
       return nullptr;
     }
@@ -1473,6 +1674,7 @@ private:
         }
         ++next_window_receive_;
       }
+      Rail& rail = RailFor(operation_id);
       const std::size_t send_length = (send_bytes + kGpuLengthAlign - 1) /
                                       kGpuLengthAlign * kGpuLengthAlign;
       const std::size_t recv_length = (recv_bytes + kGpuLengthAlign - 1) /
@@ -1480,7 +1682,7 @@ private:
       ibv_sge sge{};
       sge.addr = reinterpret_cast<std::uint64_t>(SendWindow(operation_id));
       sge.length = static_cast<std::uint32_t>(send_length);
-      sge.lkey = send_gpu_.Lkey(operation_id);
+      sge.lkey = rail.send_gpu[operation_id % kWindows]->lkey;
       ibv_send_wr wr{};
       wr.wr_id = kWriteTag | operation_id;
       wr.sg_list = send_length != 0 ? &sge : nullptr;
@@ -1489,7 +1691,7 @@ private:
       wr.opcode = IBV_WR_SEND_WITH_IMM;
       wr.imm_data = htonl(ExchangeImmediate(scope_id, operation_id));
       ibv_send_wr* bad = nullptr;
-      if (ibv_post_send(qp_, &wr, &bad) != 0) {
+      if (ibv_post_send(rail.qp, &wr, &bad) != 0) {
         SetError(error, "ibv_post_send failed");
         return false;
       }
@@ -1500,6 +1702,7 @@ private:
       return WaitForExchange(operation_id, expected, error);
     }
     const std::size_t window = (operation_id % kWindows) * kWindowBytes;
+    Rail& rail = RailFor(operation_id);
     const CollectiveHeader outgoing{
         .scope_id = scope_id,
         .operation_id = operation_id,
@@ -1510,7 +1713,7 @@ private:
     ibv_sge sge{};
     sge.addr = reinterpret_cast<std::uint64_t>(send);
     sge.length = static_cast<unsigned>(kDataOffset + send_bytes);
-    sge.lkey = send_mr_->lkey;
+    sge.lkey = rail.send_mr->lkey;
     ibv_send_wr wr{};
     wr.wr_id = kWriteTag | operation_id;
     wr.sg_list = &sge;
@@ -1518,10 +1721,10 @@ private:
     wr.send_flags = IBV_SEND_SIGNALED;
     wr.opcode = IBV_WR_RDMA_WRITE_WITH_IMM;
     wr.imm_data = htonl(static_cast<std::uint32_t>(operation_id));
-    wr.wr.rdma.remote_addr = remote_recv_address_ + window;
-    wr.wr.rdma.rkey = remote_recv_rkey_;
+    wr.wr.rdma.remote_addr = rail.remote.recv_address + window;
+    wr.wr.rdma.rkey = rail.remote.recv_rkey;
     ibv_send_wr* bad = nullptr;
-    if (ibv_post_send(qp_, &wr, &bad) != 0) {
+    if (ibv_post_send(rail.qp, &wr, &bad) != 0) {
       SetError(error, "ibv_post_send failed");
       return false;
     }
@@ -1602,7 +1805,7 @@ private:
         job = jobs_.front();
         jobs_.pop_front();
       }
-      Finished finished{.bytes = job.bytes};
+      Finished finished{.bytes = job.bytes, .error = {}};
       std::string poisoned;
       {
         std::lock_guard lock(mutex_);
@@ -1688,10 +1891,10 @@ private:
     }
   }
 
-  [[nodiscard]] bool PostReceive(std::string* error) {
+  [[nodiscard]] bool PostReceive(Rail& rail, std::string* error) {
     ibv_recv_wr wr{};
     ibv_recv_wr* bad = nullptr;
-    if (ibv_post_recv(qp_, &wr, &bad) != 0) {
+    if (ibv_post_recv(rail.qp, &wr, &bad) != 0) {
       SetError(error, "ibv_post_recv failed");
       return false;
     }
@@ -1703,16 +1906,17 @@ private:
   /// it must have run.
   [[nodiscard]] bool PostWindowReceive(std::uint64_t operation_id,
                                        std::string* error) {
+    Rail& rail = RailFor(operation_id);
     ibv_sge sge{};
     sge.addr = reinterpret_cast<std::uint64_t>(recv_gpu_.Device(operation_id));
     sge.length = static_cast<std::uint32_t>(kWindowBytes);
-    sge.lkey = recv_gpu_.Lkey(operation_id);
+    sge.lkey = rail.recv_gpu[operation_id % kWindows]->lkey;
     ibv_recv_wr wr{};
     wr.wr_id = kRecvTag | operation_id;
     wr.sg_list = &sge;
     wr.num_sge = 1;
     ibv_recv_wr* bad = nullptr;
-    if (ibv_post_recv(qp_, &wr, &bad) != 0) {
+    if (ibv_post_recv(rail.qp, &wr, &bad) != 0) {
       SetError(error, "ibv_post_recv for an exchange window failed");
       return false;
     }
@@ -1731,7 +1935,7 @@ private:
 
   /// Handles one completion for `operation`: this rank's write, or the peer's
   /// write for this exchange or the next one (the peer can be one ahead).
-  [[nodiscard]] bool TakeCompletion(const ibv_wc& completion,
+  [[nodiscard]] bool TakeCompletion(Rail& rail, const ibv_wc& completion,
                                     std::uint64_t operation,
                                     const ExpectedReceive& expected,
                                     bool* received, std::string* error) {
@@ -1745,7 +1949,7 @@ private:
       // Sends complete in order, possibly an exchange late (see
       // WaitForExchange).
       if (completion.wr_id != (kWriteTag | sends_done_) ||
-          sends_done_ > operation) {
+          sends_done_ > operation || &rail != &RailFor(sends_done_)) {
         SetError(error, "verbs send completion is out of order");
         return false;
       }
@@ -1760,7 +1964,8 @@ private:
         return false;
       }
       const std::uint32_t imm = ntohl(completion.imm_data);
-      if (completion.wr_id == (kRecvTag | operation)) {
+      if (completion.wr_id == (kRecvTag | operation) &&
+          &rail == &RailFor(operation)) {
         if (imm != expected.immediate ||
             completion.byte_len != expected.length) {
           SetError(error, "verbs collective identity or size mismatch at " +
@@ -1771,7 +1976,7 @@ private:
         }
         *received = true;
       } else if (completion.wr_id == (kRecvTag | (operation + 1)) &&
-                 !early_receive_) {
+                 &rail == &RailFor(operation + 1) && !early_receive_) {
         early_receive_ = true;
         early_immediate_ = imm;
         early_length_ = completion.byte_len;
@@ -1786,14 +1991,15 @@ private:
       SetError(error, "verbs completion has an unexpected opcode");
       return false;
     }
-    if (!PostReceive(error)) {
+    if (!PostReceive(rail, error)) {
       return false;
     }
     const std::uint32_t imm = ntohl(completion.imm_data);
-    if (imm == static_cast<std::uint32_t>(operation)) {
+    if (imm == static_cast<std::uint32_t>(operation) &&
+        &rail == &RailFor(operation)) {
       *received = true;
     } else if (imm == static_cast<std::uint32_t>(operation + 1) &&
-               !early_receive_) {
+               &rail == &RailFor(operation + 1) && !early_receive_) {
       early_receive_ = true;
     } else {
       SetError(error, "verbs peer write is out of order");
@@ -1812,6 +2018,8 @@ private:
   [[nodiscard]] bool WaitForExchange(std::uint64_t operation,
                                      const ExpectedReceive& expected,
                                      std::string* error) {
+    Rail& current = RailFor(operation);
+    Rail& previous = sends_done_ < operation ? RailFor(sends_done_) : current;
     bool received = std::exchange(early_receive_, false);
     if (received && expected.window &&
         (early_immediate_ != expected.immediate ||
@@ -1827,23 +2035,29 @@ private:
     const auto deadline = start + kExchangeTimeout;
     std::uint32_t spins = 0;
     std::array<ibv_wc, 4> completions{};
-    const auto drain = [&]() -> int {
-      const int n = ibv_poll_cq(cq_, static_cast<int>(completions.size()),
+    const auto drain = [&](Rail& rail) -> int {
+      const int n = ibv_poll_cq(rail.cq, static_cast<int>(completions.size()),
                                 completions.data());
       if (n < 0) {
         SetError(error, "ibv_poll_cq failed");
         return -1;
       }
       for (int i = 0; i < n; ++i) {
-        if (!TakeCompletion(completions[i], operation, expected, &received,
-                            error)) {
+        if (!TakeCompletion(rail, completions[i], operation, expected,
+                            &received, error)) {
           return -1;
         }
       }
       return n;
     };
+    // At most one earlier send is outstanding. Drain its CQ first so that
+    // send completions retire in order even if the new rail is faster.
+    // On two rails that CQ can also hold the next exchange's early receive.
     while (!(received && sends_done_ >= operation)) {
-      const int n = drain();
+      Rail& rail = sends_done_ < operation ? previous : current;
+      auto* cq = rail.cq;
+      auto* channel = rail.channel;
+      const int n = drain(rail);
       if (n < 0) {
         return false;
       }
@@ -1854,7 +2068,7 @@ private:
         SpinPause(&spins);
         continue;
       }
-      if (completion_channel_ == nullptr) {
+      if (channel == nullptr) {
         if (std::chrono::steady_clock::now() >= deadline) {
           SetError(error, "verbs all-reduce timed out");
           return false;
@@ -1864,11 +2078,11 @@ private:
       }
       // Arm, then drain once more: a completion that arrived before arming
       // raises no event.
-      if (ibv_req_notify_cq(cq_, 0) != 0) {
+      if (ibv_req_notify_cq(cq, 0) != 0) {
         SetError(error, "ibv_req_notify_cq failed");
         return false;
       }
-      const int late = drain();
+      const int late = drain(rail);
       if (late < 0) {
         return false;
       }
@@ -1881,7 +2095,7 @@ private:
         return false;
       }
       std::array<pollfd, 2> fds{
-          pollfd{.fd = completion_channel_->fd, .events = POLLIN, .revents = 0},
+          pollfd{.fd = channel->fd, .events = POLLIN, .revents = 0},
           pollfd{.fd = control_->fd(), .events = POLLIN, .revents = 0}};
       const int result = ::poll(
           fds.data(), fds.size(),
@@ -1902,34 +2116,22 @@ private:
       if (fds[0].revents != 0) {
         ibv_cq* event_cq = nullptr;
         void* event_context = nullptr;
-        if (ibv_get_cq_event(completion_channel_, &event_cq, &event_context) !=
-                0 ||
-            event_cq != cq_) {
+        if (ibv_get_cq_event(channel, &event_cq, &event_context) != 0 ||
+            event_cq != cq) {
           SetError(error, "verbs completion event failed");
           return false;
         }
-        ibv_ack_cq_events(cq_, 1);
+        ibv_ack_cq_events(cq, 1);
       }
     }
     return true;
   }
 
   void Cleanup() noexcept {
-    // The worker uses the queue pair and buffers until it stops.
+    // The worker uses the queue pairs and buffers until it stops.
     StopWorker();
     control_.reset();
-    if (qp_ != nullptr) {
-      ibv_destroy_qp(qp_);
-      qp_ = nullptr;
-    }
-    if (send_mr_ != nullptr) {
-      (void)ibv_dereg_mr(send_mr_);
-      send_mr_ = nullptr;
-    }
-    if (recv_mr_ != nullptr) {
-      (void)ibv_dereg_mr(recv_mr_);
-      recv_mr_ = nullptr;
-    }
+    rails_.clear();
     send_gpu_.Release();
     recv_gpu_.Release();
     if (send_registered_) {
@@ -1950,32 +2152,12 @@ private:
       (void)hipHostFree(flags_);
       flags_ = nullptr;
     }
-    if (completion_channel_ != nullptr) {
-      (void)ibv_destroy_comp_channel(completion_channel_);
-      completion_channel_ = nullptr;
-    }
-    if (cq_ != nullptr) {
-      ibv_destroy_cq(cq_);
-      cq_ = nullptr;
-    }
-    if (pd_ != nullptr) {
-      ibv_dealloc_pd(pd_);
-      pd_ = nullptr;
-    }
-    if (context_ != nullptr) {
-      ibv_close_device(context_);
-      context_ = nullptr;
-    }
   }
 
   IbrverbsConfig config_;
-  ibv_context* context_{nullptr};
-  ibv_pd* pd_{nullptr};
-  ibv_cq* cq_{nullptr};
-  ibv_comp_channel* completion_channel_{nullptr};
-  ibv_qp* qp_{nullptr};
-  ibv_mr* send_mr_{nullptr};
-  ibv_mr* recv_mr_{nullptr};
+  std::vector<std::unique_ptr<Rail>> rails_;
+  std::size_t requested_{0};
+  std::string rail_error_;
   void* send_buffer_{nullptr};
   void* recv_buffer_{nullptr};
   void* send_device_{nullptr};
@@ -1996,13 +2178,6 @@ private:
   std::size_t data_offset_{kDataOffset};
   // The next exchange whose device receive window is not yet posted.
   std::uint64_t next_window_receive_{0};
-  ibv_gid local_sgid_{};
-  std::string device_name_;
-  std::uint8_t link_layer_{IBV_LINK_LAYER_INFINIBAND};
-  std::uint8_t gid_index_{0};
-  ibv_mtu mtu_{IBV_MTU_256};
-  std::uint64_t remote_recv_address_{0};
-  std::uint32_t remote_recv_rkey_{0};
   std::unique_ptr<Socket> control_;
   std::optional<std::uint64_t> bound_scope_;
   // Monotonic for the communicator lifetime; scope_id supplies request
@@ -2015,7 +2190,7 @@ private:
   // once its exchange is current.
   std::uint32_t early_immediate_{0};
   std::uint32_t early_length_{0};
-  // With device windows: sends whose completion has been seen, in order.
+  // Sends whose completions have been consumed, in operation order.
   std::uint64_t sends_done_{0};
   bool poisoned_{false};
   // The first failure that poisoned the communicator.

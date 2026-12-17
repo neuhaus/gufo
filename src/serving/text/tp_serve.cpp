@@ -6,7 +6,6 @@
 #include <cstdlib>
 #include <iostream>
 #include <limits>
-#include <optional>
 #include <stop_token>
 #include <utility>
 
@@ -46,9 +45,7 @@ bool PrepareTpConfig(const TpServeOptions& opts, TextTpConfig* out,
       opts.tp_device >
           static_cast<std::uint32_t>(std::numeric_limits<int>::max()) ||
       opts.tp_rdma_port == 0 ||
-      opts.tp_rdma_port > std::numeric_limits<std::uint8_t>::max() ||
-      opts.tp_gid_index < -1 ||
-      opts.tp_gid_index > std::numeric_limits<std::uint8_t>::max()) {
+      opts.tp_rdma_port > std::numeric_limits<std::uint8_t>::max()) {
     std::cerr << "Error: invalid TP2 network/device options\n";
     *exit_code = 2;
     return false;
@@ -71,10 +68,7 @@ bool PrepareTpConfig(const TpServeOptions& opts, TextTpConfig* out,
       .bootstrap_port = static_cast<std::uint16_t>(opts.tp_bootstrap_port),
       .rdma_device = opts.tp_rdma_device,
       .rdma_port = opts.tp_rdma_port,
-      .gid_index = opts.tp_gid_index < 0
-                       ? std::nullopt
-                       : std::optional<std::uint32_t>(
-                             static_cast<std::uint32_t>(opts.tp_gid_index)),
+      .gid_indices = opts.tp_gid_indices,
   };
   std::shared_ptr<TpControlChannel> tp_control;
 #if defined(GUFO_HAS_TP2_CONTROL)

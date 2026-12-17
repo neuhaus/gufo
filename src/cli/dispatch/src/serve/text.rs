@@ -63,7 +63,7 @@ pub struct GufoCliServeLlm {
     pub tp_rdma_port: GufoCliUnsigned,
     pub tp_bootstrap_port: GufoCliUnsigned,
     pub tp_control_port: GufoCliUnsigned,
-    pub tp_gid_index: GufoCliSigned,
+    pub tp_gid_indices: GufoCliBytes,
     pub tp_bootstrap_host: GufoCliBytes,
     pub tp_control_token: GufoCliBytes,
     pub tp_rdma_device: GufoCliBytes,
@@ -111,7 +111,7 @@ pub(crate) struct Config {
     pub tp_rdma_port: Option<u64>,
     pub tp_bootstrap_port: Option<u64>,
     pub tp_control_port: Option<u64>,
-    pub tp_gid_index: Option<i64>,
+    pub tp_gid_indices: Vec<u8>,
     pub tp_bootstrap_host: Vec<u8>,
     pub tp_control_token: Vec<u8>,
     pub tp_rdma_device: Vec<u8>,
@@ -168,7 +168,7 @@ impl Config {
             tp_rdma_port: unsigned(self.tp_rdma_port),
             tp_bootstrap_port: unsigned(self.tp_bootstrap_port),
             tp_control_port: unsigned(self.tp_control_port),
-            tp_gid_index: signed(self.tp_gid_index),
+            tp_gid_indices: bytes(&self.tp_gid_indices),
             tp_bootstrap_host: bytes(&self.tp_bootstrap_host),
             tp_control_token: bytes(&self.tp_control_token),
             tp_rdma_device: bytes(&self.tp_rdma_device),
@@ -531,9 +531,9 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
                 b"",
                 b"--tp-rdma-device",
                 b"NAME",
-                b"RDMA device (default: the host's only one)",
+                b"Up to 8 distinct comma-separated RDMA devices (default: the host's only one)",
                 TP2,
-                Kind::Bytes,
+                Kind::Custom,
             ),
             rdma_port: add(
                 b"",
@@ -547,9 +547,9 @@ snapshots and each disk read (default: 0 = auto, at most the disk budget and 1/8
                 b"",
                 b"--tp-gid-index",
                 b"N",
-                b"RDMA GID index (default: 0 on InfiniBand, the port's RoCE v2 GID on RoCE)",
+                b"Comma-separated GID indices, one per device (default: 0 on InfiniBand, automatic on RoCE)",
                 TP2,
-                Kind::Int64,
+                Kind::Custom,
             ),
         };
         Self {
@@ -605,7 +605,7 @@ fn check_cache_ram(value: &[u8]) -> Result<(), Vec<u8>> {
 }
 
 impl Options {
-    fn config(&self, parsed: &Parsed, names: Vec<Vec<u8>>) -> Config {
+    fn config(&self, parsed: &Parsed, names: Vec<Vec<u8>>, tp_gid_indices: Vec<u8>) -> Config {
         let bytes = |index| parsed.bytes(index).unwrap_or_default();
         Config {
             model: bytes(self.model),
@@ -647,12 +647,42 @@ impl Options {
             tp_rdma_port: parsed.unsigned(self.tp.rdma_port),
             tp_bootstrap_port: parsed.unsigned(self.tp.bootstrap_port),
             tp_control_port: parsed.unsigned(self.tp.control_port),
-            tp_gid_index: parsed.int64(self.tp.gid_index),
+            tp_gid_indices,
             tp_bootstrap_host: bytes(self.tp.bootstrap_host),
             tp_control_token: bytes(self.tp.control_token),
             tp_rdma_device: bytes(self.tp.rdma_device),
         }
     }
+}
+
+const MAX_RAILS: usize = 8;
+
+fn rdma_device_count(value: &[u8]) -> Result<usize, Vec<u8>> {
+    if value.is_empty() {
+        return Ok(1);
+    }
+    let mut devices = Vec::with_capacity(MAX_RAILS);
+    for name in value.split(|&byte| byte == b',') {
+        if name.is_empty() || devices.contains(&name) || devices.len() == MAX_RAILS {
+            return Err(b"--tp-rdma-device expects up to 8 distinct nonempty names".to_vec());
+        }
+        devices.push(name);
+    }
+    Ok(devices.len())
+}
+
+fn gid_indices(value: &[u8]) -> Result<Vec<u8>, Vec<u8>> {
+    let mut indices = Vec::with_capacity(MAX_RAILS);
+    for field in value.split(|&byte| byte == b',') {
+        if indices.len() == MAX_RAILS {
+            return Err(b"--tp-gid-index accepts at most 8 indices".to_vec());
+        }
+        let index = parser::unsigned(field)
+            .and_then(|v| u8::try_from(v).ok())
+            .ok_or_else(|| b"--tp-gid-index expects indices from 0 to 255".to_vec())?;
+        indices.push(index);
+    }
+    Ok(indices)
 }
 
 pub(crate) fn parse(
@@ -663,6 +693,8 @@ pub(crate) fn parse(
     let mut options = Options::new(b"llm");
     let mut names = ServedNames::default();
     let (names_index, cache_ram_index) = (options.names, options.cache_ram);
+    let mut device_count = 1;
+    let mut indices = None;
     let parsed = parse_modality(
         &mut options.parser,
         true,
@@ -674,13 +706,23 @@ pub(crate) fn parse(
                 names.add(value)
             } else if index == cache_ram_index {
                 check_cache_ram(value)
+            } else if index == options.tp.rdma_device {
+                device_count = rdma_device_count(value)?;
+                Ok(())
+            } else if index == options.tp.gid_index {
+                // Keep the single-device automatic sentinel.
+                indices = Some(if value == b"-1" { Vec::new() } else { gid_indices(value)? });
+                Ok(())
             } else {
                 Ok(())
             }
         },
     )?;
+    if indices.as_ref().is_some_and(|v| v.len().max(1) != device_count) {
+        return Err(b"--tp-gid-index requires one index per RDMA device".to_vec());
+    }
     Ok(parsed.map(|(server, tokens, parsed)| {
-        let config = options.config(&parsed, names.0);
+        let config = options.config(&parsed, names.0, indices.unwrap_or_default());
         (server, tokens, config)
     }))
 }

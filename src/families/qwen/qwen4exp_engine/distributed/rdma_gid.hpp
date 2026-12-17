@@ -2,12 +2,19 @@
 #define GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_DISTRIBUTED_RDMA_GID_HPP_
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 
 namespace gufo::models::qwen4exp::distributed {
+
+/// Both ranks use the same ordered list of active rail pairs.
+[[nodiscard]] constexpr std::size_t RdmaRail(std::uint64_t operation_id,
+                                             std::size_t rail_count) noexcept {
+  return operation_id % rail_count;
+}
 
 enum class RdmaGidType { kInfiniBand, kRoceV1, kRoceV2 };
 

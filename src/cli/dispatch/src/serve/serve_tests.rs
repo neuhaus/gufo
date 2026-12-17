@@ -37,6 +37,26 @@ fn text_options_keep_defaults_unless_given() {
     assert_eq!(config.max_pending_requests_per_client, None);
 }
 
+#[test]
+fn tp_rdma_rails() {
+    let parse = |a: &[&str]| text::parse(&args(a), &[], &float);
+    let (_, _, config) =
+        parse(&["--tp-gid-index", "3,3", "--tp-rdma-device", "x,y"]).unwrap().unwrap();
+    assert_eq!(config.tp_rdma_device, b"x,y");
+    assert_eq!(config.tp_gid_indices, [3, 3]);
+    assert!(parse(&["--tp-rdma-device="]).is_ok());
+    assert!(parse(&["--tp-gid-index", "-1"]).is_ok());
+    assert!(parse(&["--tp-rdma-device", "a,b,c,d,e,f,g,h"]).is_ok());
+    for names in ["a,", ",a", "a,,b", "x,y,x", "a,b,c,d,e,f,g,h,i"] {
+        assert!(parse(&["--tp-rdma-device", names]).is_err(), "{names}");
+    }
+    for gids in ["3", "3,", ",3", "1,2,3", "256,2", "-1,2", "a,b"] {
+        assert!(parse(&["--tp-rdma-device", "x,y", "--tp-gid-index", gids]).is_err(), "{gids}");
+    }
+    let (_, _, config) = parse(&["--tp-rdma-device=x,y", "--tp-gid-index=0,255"]).unwrap().unwrap();
+    assert_eq!(config.tp_gid_indices, [0, 255]);
+}
+
 /// The first line of clap's message, after `error: `.
 fn error<T>(result: Result<T, Vec<u8>>) -> String {
     let text = String::from_utf8(result.err().unwrap()).unwrap();

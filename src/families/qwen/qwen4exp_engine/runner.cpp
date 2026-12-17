@@ -1148,6 +1148,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
             .rdma_device = options.tp.rdma_device,
             .rdma_port = options.tp.rdma_port,
             .gid_index = options.tp.gid_index,
+            .gid_indices = options.tp.gid_indices,
         },
         &tp_error);
     if (communicator == nullptr) {

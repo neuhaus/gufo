@@ -946,6 +946,9 @@ struct TextRunnerTpOptions {
   std::string rdma_device;
   std::uint32_t rdma_port{1};
   std::optional<std::uint32_t> gid_index;
+  /// For multiple comma-separated devices, one index per device in list
+  /// order, or empty for automatic selection. Leave gid_index unset.
+  std::vector<std::uint8_t> gid_indices{};
 };
 
 struct TextRunnerOptions {

@@ -118,7 +118,10 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
   Set(options.tp_rdma_port, &text.tp.tp_rdma_port);
   Set(options.tp_bootstrap_port, &text.tp.tp_bootstrap_port);
   Set(options.tp_control_port, &text.tp.tp_control_port);
-  Set(options.tp_gid_index, &text.tp.tp_gid_index);
+  const auto gids = options.tp_gid_indices;
+  if (gids.len != 0) {
+    text.tp.tp_gid_indices.assign(gids.data, gids.data + gids.len);
+  }
   text.tp.tp_bootstrap_host = Native(options.tp_bootstrap_host);
   text.tp.tp_control_token = Native(options.tp_control_token);
   text.tp.tp_rdma_device = Native(options.tp_rdma_device);

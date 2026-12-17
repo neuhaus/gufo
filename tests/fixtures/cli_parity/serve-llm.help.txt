@@ -71,9 +71,9 @@ TP2:
       --tp-control-port <N>       TCP worker control port (default: 18516)
       --tp-control-token <TOKEN>  Shared token for TP worker authentication
       --tp-device <N>             HIP device index
-      --tp-rdma-device <NAME>     RDMA device (default: the host's only one)
+      --tp-rdma-device <NAME>     Up to 8 distinct comma-separated RDMA devices (default: the host's only one)
       --tp-rdma-port <N>          RDMA device port (default: 1)
-      --tp-gid-index <N>          RDMA GID index (default: 0 on InfiniBand, the port's RoCE v2 GID on RoCE)
+      --tp-gid-index <N>          Comma-separated GID indices, one per device (default: 0 on InfiniBand, automatic on RoCE)
 
 Server:
   -i, --host <IP>              Bind address
