@@ -571,7 +571,15 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
           .world_size = tp_world_size,
           .max_context = desc.max_context,
           .max_draft_tokens = impl_->tp.max_draft_tokens,
-          .use_mtp = desc.capabilities.multi_token_decode,
+          // "use_mtp" here means the MTP speculative backend is active, not
+          // the model's (session-)batching capability. Deriving it from the
+          // capability made the TP=2 control handshake impossible for any
+          // DFlash2/DSpark model: the capability flag is true whenever the
+          // engine batch-decodes sessions, while max_draft_tokens is only
+          // non-zero for the MTP backend, so the validator always rejected
+          // the pair. Derive it from the configured draft width instead —
+          // non-zero exactly when the MTP backend is active.
+          .use_mtp = impl_->tp.max_draft_tokens != 0,
           .auth_token = impl_->tp.auth_token,
           .prefill_chunk_tokens =
               static_cast<std::uint32_t>(desc.scheduling.pass_tokens),
